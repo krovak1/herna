@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Herna
+GenericName=Správce her pro Proton
+Comment=Instalace Windows her do Proton prefixů a herní knihovna
+Exec=herna %f
+Icon=herna
+Terminal=false
+Categories=Game;Utility;
+Keywords=proton;wine;games;hry;prefix;iso;
+MimeType=application/x-ms-dos-executable;application/x-msdownload;application/x-msi;application/x-ms-shortcut;application/x-cd-image;application/x-iso9660-image;

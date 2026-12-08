@@ -1,0 +1,914 @@
+"""Herna – jádro: konfigurace, knihovna her, Proton, ProtonDB/Steam, disky, .desktop."""
+from __future__ import annotations
+
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tarfile
+import time
+import urllib.parse
+import urllib.request
+import uuid
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+
+APP_NAME = "Herna"
+APP_ID = "herna"
+VERSION = "1.1.0"
+
+HOME = Path.home()
+XDG_CONFIG = Path(os.environ.get("XDG_CONFIG_HOME", HOME / ".config"))
+XDG_DATA = Path(os.environ.get("XDG_DATA_HOME", HOME / ".local/share"))
+CONFIG_DIR = XDG_CONFIG / APP_ID
+DATA_DIR = XDG_DATA / APP_ID
+CONFIG_FILE = CONFIG_DIR / "config.json"
+LIBRARY_FILE = DATA_DIR / "library.json"
+COVERS_DIR = DATA_DIR / "covers"
+ICONS_DIR = DATA_DIR / "icons"
+APPS_DIR = XDG_DATA / "applications"
+UA = f"{APP_NAME}/{VERSION} (+https://github.com/krovak1/herna)"
+
+IS_LINUX = sys.platform.startswith("linux")
+
+
+# --------------------------------------------------------------------------- #
+# Pomocné funkce
+# --------------------------------------------------------------------------- #
+def slugify(text: str) -> str:
+    import unicodedata
+    t = unicodedata.normalize("NFKD", text).encode("ascii", "ignore").decode()
+    t = re.sub(r"[^A-Za-z0-9]+", "-", t).strip("-").lower()
+    return t or "hra"
+
+
+def http_get(url: str, timeout: int = 20) -> bytes:
+    req = urllib.request.Request(url, headers={"User-Agent": UA})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return r.read()
+
+
+def http_json(url: str, timeout: int = 20):
+    return json.loads(http_get(url, timeout).decode("utf-8", "replace"))
+
+
+def human_time(seconds: float) -> str:
+    seconds = int(seconds or 0)
+    if seconds < 60:
+        return "méně než minuta" if seconds else "zatím nehráno"
+    h, m = divmod(seconds // 60, 60)
+    return f"{h} h {m} min" if h else f"{m} min"
+
+
+def clean_title(raw: str) -> str:
+    """Z názvu souboru / štítku disku udělá rozumný název hry."""
+    t = Path(raw).stem if "." in raw[-5:] else raw
+    t = re.sub(r"(?i)[_\s\-]v?\d+(\.\d+){1,3}(?=[_\s\-]|$)", " ", t)
+    t = re.sub(r"[_\.]+", " ", t)
+    t = re.sub(r"\b(setup|install(er)?|cd\d*|dvd\d*|disc\s*\d+|disk\s*\d+|gog)\b",
+               " ", t, flags=re.I)
+    t = re.sub(r"[\[\(].*?[\]\)]", " ", t)
+    t = re.sub(r"\s+", " ", t).strip(" -")
+    return t.title() if t.isupper() or t.islower() else t
+
+
+# --------------------------------------------------------------------------- #
+# Konfigurace
+# --------------------------------------------------------------------------- #
+DEFAULT_CONFIG = {
+    "prefix_dir": str(HOME / "Games" / "Herna"),
+    "proton_download_dir": str(DATA_DIR / "proton"),
+    "extra_proton_dirs": [],
+    "default_proton": "",            # prázdné = nejnovější GE
+    "use_umu": True,                 # pokud je umu-run k dispozici
+    "desktop_shortcut": False,       # ikona i na plochu
+    "theme": "dark",
+}
+
+
+class Config(dict):
+    def __init__(self):
+        super().__init__(DEFAULT_CONFIG)
+        try:
+            self.update(json.loads(CONFIG_FILE.read_text()))
+        except Exception:
+            pass
+
+    def save(self):
+        CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+        CONFIG_FILE.write_text(json.dumps(self, indent=2, ensure_ascii=False))
+
+
+# --------------------------------------------------------------------------- #
+# Knihovna her
+# --------------------------------------------------------------------------- #
+@dataclass
+class Game:
+    id: str
+    name: str
+    prefix: str
+    proton: str = ""                 # cesta k adresáři Protonu
+    exe: str = ""                    # absolutní linuxová cesta k exe
+    workdir: str = ""
+    args: str = ""
+    env: dict = field(default_factory=dict)
+    steam_appid: int = 0
+    protondb_tier: str = ""
+    description: str = ""
+    genres: list = field(default_factory=list)
+    developers: list = field(default_factory=list)
+    release: str = ""
+    cover: str = ""
+    icon: str = ""
+    # volby
+    dxvk: bool = True
+    esync: bool = True
+    fsync: bool = True
+    nvapi: bool = False
+    mangohud: bool = False
+    gamemode: bool = False
+    # statistiky
+    added: float = field(default_factory=time.time)
+    last_played: float = 0
+    playtime: float = 0
+
+    @staticmethod
+    def from_dict(d: dict) -> "Game":
+        known = {k: v for k, v in d.items() if k in Game.__dataclass_fields__}
+        return Game(**known)
+
+    @property
+    def drive_c(self) -> Path:
+        return Path(self.prefix) / "pfx" / "drive_c"
+
+    @property
+    def desktop_file(self) -> Path:
+        return APPS_DIR / f"herna-{self.id}.desktop"
+
+
+class Library:
+    def __init__(self):
+        self.games: dict[str, Game] = {}
+        self.load()
+
+    def load(self):
+        try:
+            data = json.loads(LIBRARY_FILE.read_text())
+            self.games = {g["id"]: Game.from_dict(g) for g in data.get("games", [])}
+        except Exception:
+            self.games = {}
+
+    def save(self):
+        DATA_DIR.mkdir(parents=True, exist_ok=True)
+        tmp = LIBRARY_FILE.with_suffix(".tmp")
+        tmp.write_text(json.dumps({"version": 1, "games": [asdict(g) for g in self.games.values()]},
+                                  indent=2, ensure_ascii=False))
+        tmp.replace(LIBRARY_FILE)
+
+    def add(self, g: Game):
+        self.games[g.id] = g
+        self.save()
+
+    def remove(self, gid: str, delete_prefix: bool = False):
+        g = self.games.pop(gid, None)
+        if not g:
+            return
+        remove_desktop_entry(g)
+        for p in (g.cover, g.icon):
+            if p and p.startswith(str(DATA_DIR)):
+                Path(p).unlink(missing_ok=True)
+        if delete_prefix and g.prefix and Path(g.prefix).is_dir():
+            shutil.rmtree(g.prefix, ignore_errors=True)
+        self.save()
+
+    def sorted(self) -> list[Game]:
+        return sorted(self.games.values(), key=lambda g: g.name.lower())
+
+
+def new_game_id() -> str:
+    return uuid.uuid4().hex[:10]
+
+
+# --------------------------------------------------------------------------- #
+# Proton
+# --------------------------------------------------------------------------- #
+GE_RELEASES = "https://api.github.com/repos/GloriousEggroll/proton-ge-custom/releases?per_page=15"
+
+
+@dataclass
+class ProtonBuild:
+    name: str
+    path: str
+    source: str  # "Herna", "Steam", "Steam (oficiální)", "vlastní"
+
+    @property
+    def is_ge(self) -> bool:
+        return "GE" in self.name.upper()
+
+
+def _version_key(name: str):
+    nums = [int(x) for x in re.findall(r"\d+", name)]
+    return (("GE" in name.upper()), nums)
+
+
+def proton_search_dirs(cfg: Config) -> list[tuple[Path, str]]:
+    dirs = [(Path(cfg["proton_download_dir"]), "Herna")]
+    for steam in (HOME / ".steam/root", HOME / ".local/share/Steam", HOME / ".steam/steam",
+                  HOME / ".var/app/com.valvesoftware.Steam/data/Steam"):
+        dirs.append((steam / "compatibilitytools.d", "Steam"))
+        dirs.append((steam / "steamapps/common", "Steam (oficiální)"))
+    for d in cfg.get("extra_proton_dirs", []):
+        dirs.append((Path(d), "vlastní"))
+    return dirs
+
+
+def find_protons(cfg: Config) -> list[ProtonBuild]:
+    found: dict[str, ProtonBuild] = {}
+    for d, src in proton_search_dirs(cfg):
+        if not d.is_dir():
+            continue
+        for sub in d.iterdir():
+            try:
+                if (sub / "proton").is_file():
+                    real = str(sub.resolve())
+                    if real not in found:
+                        found[real] = ProtonBuild(sub.name, str(sub), src)
+            except OSError:
+                pass
+    return sorted(found.values(), key=lambda p: _version_key(p.name), reverse=True)
+
+
+def latest_ge(protons: list[ProtonBuild]) -> ProtonBuild | None:
+    ge = [p for p in protons if p.is_ge]
+    return ge[0] if ge else (protons[0] if protons else None)
+
+
+def fetch_ge_releases() -> list[dict]:
+    out = []
+    for rel in http_json(GE_RELEASES):
+        asset = next((a for a in rel.get("assets", []) if a["name"].endswith(".tar.gz")), None)
+        if asset:
+            out.append({"tag": rel["tag_name"], "url": asset["browser_download_url"],
+                        "size": asset.get("size", 0), "date": rel.get("published_at", "")[:10]})
+    return out
+
+
+def download_proton(url: str, dest_dir: Path, progress=None, cancelled=lambda: False) -> Path:
+    """Stáhne a rozbalí Proton-GE. progress(done, total)."""
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    tmp = dest_dir / (Path(urllib.parse.urlparse(url).path).name + ".part")
+    req = urllib.request.Request(url, headers={"User-Agent": UA})
+    with urllib.request.urlopen(req, timeout=60) as r, open(tmp, "wb") as f:
+        total = int(r.headers.get("Content-Length") or 0)
+        done = 0
+        while chunk := r.read(1 << 20):
+            if cancelled():
+                f.close()
+                tmp.unlink(missing_ok=True)
+                raise RuntimeError("Zrušeno")
+            f.write(chunk)
+            done += len(chunk)
+            if progress:
+                progress(done, total)
+    with tarfile.open(tmp) as tar:
+        top = tar.getnames()[0].split("/")[0]
+        members = [m for m in tar.getmembers()
+                   if not (m.name.startswith("/") or ".." in Path(m.name).parts)]
+        try:
+            tar.extractall(dest_dir, members=members, filter="tar")
+        except TypeError:  # Python < 3.12
+            tar.extractall(dest_dir, members=members)
+    tmp.unlink(missing_ok=True)
+    return dest_dir / top
+
+
+# --------------------------------------------------------------------------- #
+# Steam / ProtonDB
+# --------------------------------------------------------------------------- #
+TIER_CZ = {
+    "platinum": ("Platinum", "#b4c7dc", "Funguje perfektně bez úprav."),
+    "gold": ("Gold", "#cfb53b", "Funguje výborně, občas drobné úpravy."),
+    "silver": ("Silver", "#a6a6a6", "Hratelné, ale s menšími problémy."),
+    "bronze": ("Bronze", "#cd7f32", "Spustí se, ale hraní kazí chyby."),
+    "borked": ("Borked", "#ff4444", "Podle hráčů nefunguje."),
+    "pending": ("Čeká", "#777777", "Zatím málo hlášení."),
+    "native": ("Nativní", "#4caf50", "Hra má linuxovou verzi."),
+}
+
+
+def steam_search(term: str) -> list[dict]:
+    url = ("https://store.steampowered.com/api/storesearch/?l=czech&cc=CZ&term="
+           + urllib.parse.quote(term))
+    data = http_json(url)
+    return [{"id": it["id"], "name": it["name"], "image": it.get("tiny_image", "")}
+            for it in data.get("items", []) if it.get("type") in (None, "app", "game")]
+
+
+def steam_details(appid: int) -> dict:
+    data = http_json(f"https://store.steampowered.com/api/appdetails?appids={appid}&l=czech")
+    entry = data.get(str(appid), {})
+    if not entry.get("success"):
+        return {}
+    d = entry["data"]
+    desc = re.sub(r"<[^>]+>", "", d.get("short_description", "")).strip()
+    return {
+        "name": d.get("name", ""),
+        "description": desc,
+        "genres": [g["description"] for g in d.get("genres", [])],
+        "developers": d.get("developers", []),
+        "release": d.get("release_date", {}).get("date", ""),
+        "header": d.get("header_image", ""),
+        "linux": d.get("platforms", {}).get("linux", False),
+    }
+
+
+def protondb_summary(appid: int) -> dict:
+    try:
+        return http_json(f"https://www.protondb.com/api/v1/reports/summaries/{appid}.json")
+    except Exception:
+        return {}
+
+
+def recommend_proton(summary: dict, protons: list[ProtonBuild], cfg: Config):
+    """Vrátí (doporučený ProtonBuild | None, text). ProtonDB neposkytuje veřejně
+    doporučenou verzi, takže se rozhoduje podle hodnocení."""
+    tier = (summary.get("trendingTier") or summary.get("tier") or "").lower()
+    default = next((p for p in protons if p.path == cfg.get("default_proton")), None)
+    ge = latest_ge(protons)
+    official = next((p for p in protons if not p.is_ge and "experimental" not in p.name.lower()), None)
+    if not protons:
+        return None, "Nemáš žádný Proton – stáhni Proton-GE tlačítkem vedle."
+    n = summary.get("total", 0)
+    info = f"ProtonDB: {TIER_CZ.get(tier, (tier or 'bez hodnocení',))[0]}"
+    if n:
+        info += f" ({n} hlášení)"
+    if tier in ("platinum", "gold"):
+        pick = default or official or ge
+        return pick, f"{info}. Hra běží dobře, stačí výchozí/stabilní Proton."
+    if tier in ("silver", "bronze"):
+        return ge, f"{info}. Doporučuji Proton-GE – obsahuje opravy (protonfixes) pro problémové hry."
+    if tier == "borked":
+        return ge, f"{info}. Hráči hlásí problémy, zkus nejnovější Proton-GE a mrkni na ProtonDB."
+    return default or ge, f"{info}. Bez dat – použije se Proton-GE (nejširší kompatibilita)."
+
+
+def download_cover(appid: int, dest_stem: Path) -> str:
+    """Stáhne obal (600x900), jinak header. Vrací cestu nebo ''."""
+    COVERS_DIR.mkdir(parents=True, exist_ok=True)
+    cdn = f"https://cdn.cloudflare.steamstatic.com/steam/apps/{appid}"
+    for name in ("library_600x900_2x.jpg", "library_600x900.jpg", "header.jpg"):
+        try:
+            data = http_get(f"{cdn}/{name}", 15)
+            if len(data) > 2000:
+                p = dest_stem.with_suffix(".jpg")
+                p.write_bytes(data)
+                return str(p)
+        except Exception:
+            continue
+    return ""
+
+
+# --------------------------------------------------------------------------- #
+# Disky / ISO
+# --------------------------------------------------------------------------- #
+def _run(cmd: list[str], timeout=30) -> str:
+    return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout).stdout
+
+
+def optical_drives() -> list[dict]:
+    """[{dev, label, mount}] pro všechny CD/DVD mechaniky (i prázdné)."""
+    try:
+        data = json.loads(_run(["lsblk", "-J", "-o", "NAME,TYPE,LABEL,MOUNTPOINT,RM"]))
+    except Exception:
+        return []
+    out = []
+    for b in data.get("blockdevices", []):
+        if b.get("type") == "rom":
+            out.append({"dev": "/dev/" + b["name"], "label": b.get("label") or "",
+                        "mount": b.get("mountpoint") or ""})
+    return out
+
+
+def _mountpoint_of(dev: str) -> str:
+    lines = [l.strip() for l in _run(["lsblk", "-no", "MOUNTPOINT", dev]).splitlines() if l.strip()]
+    return lines[0] if lines else ""
+
+
+def mount_device(dev: str) -> str:
+    mp = _mountpoint_of(dev)
+    if mp:
+        return mp
+    out = _run(["udisksctl", "mount", "-b", dev], 60)
+    m = re.search(r" at (.+?)\.?$", out.strip())
+    return m.group(1) if m else _mountpoint_of(dev)
+
+
+def mount_iso(iso: str) -> tuple[str, str]:
+    """Připojí ISO přes udisks (bez roota). Vrací (loop_dev, mountpoint)."""
+    if not shutil.which("udisksctl"):
+        raise RuntimeError("Chybí udisksctl (balíček udisks2).")
+    out = _run(["udisksctl", "loop-setup", "-r", "-f", iso], 60)
+    m = re.search(r"(/dev/loop\d+)", out)
+    if not m:
+        raise RuntimeError(f"ISO se nepodařilo připojit:\n{out}")
+    loop = m.group(1)
+    for _ in range(20):           # desktop často připojí sám
+        mp = _mountpoint_of(loop)
+        if mp:
+            return loop, mp
+        time.sleep(0.3)
+    return loop, mount_device(loop)
+
+
+def unmount_iso(loop: str):
+    subprocess.run(["udisksctl", "unmount", "-b", loop], capture_output=True)
+    subprocess.run(["udisksctl", "loop-delete", "-b", loop], capture_output=True)
+
+
+def media_label(path: str) -> str:
+    try:
+        return _run(["lsblk", "-no", "LABEL", path]).strip() or ""
+    except Exception:
+        return ""
+
+
+def find_installer(root: str) -> tuple[str, str]:
+    """Najde instalátor na médiu. Vrací (exe, název z autorun.inf)."""
+    rootp = Path(root)
+    label = ""
+    autorun = next((p for p in rootp.iterdir() if p.name.lower() == "autorun.inf"), None) \
+        if rootp.is_dir() else None
+    if autorun:
+        try:
+            text = autorun.read_text(errors="ignore")
+            m = re.search(r"^\s*label\s*=\s*(.+)$", text, re.I | re.M)
+            label = m.group(1).strip() if m else ""
+            m = re.search(r"^\s*open\s*=\s*(.+)$", text, re.I | re.M)
+            if m:
+                rel = m.group(1).strip().split(" ")[0].replace("\\", "/")
+                cand = _ci_path(rootp, rel)
+                if cand and cand.suffix.lower() in (".exe", ".msi"):
+                    return str(cand), label
+        except Exception:
+            pass
+    for name in ("setup.exe", "install.exe", "autorun.exe", "installer.exe", "setup.msi"):
+        cand = _ci_path(rootp, name)
+        if cand:
+            return str(cand), label
+    exes = sorted(rootp.glob("*.[eE][xX][eE]"))
+    return (str(exes[0]) if exes else ""), label
+
+
+def _ci_path(root: Path, rel: str) -> Path | None:
+    """Case-insensitive dohledání cesty (CD bývají VELKÝMI písmeny)."""
+    cur = root
+    for part in [p for p in rel.split("/") if p]:
+        try:
+            match = next((c for c in cur.iterdir() if c.name.lower() == part.lower()), None)
+        except OSError:
+            return None
+        if not match:
+            return None
+        cur = match
+    return cur if cur.is_file() else None
+
+
+# --------------------------------------------------------------------------- #
+# Spouštění
+# --------------------------------------------------------------------------- #
+def umu_available() -> str | None:
+    return shutil.which("umu-run")
+
+
+def prepare_prefix(prefix: Path):
+    """Struktura kompatibilní s Protonem i umu: prefix/pfx -> '.'."""
+    prefix.mkdir(parents=True, exist_ok=True)
+    pfx = prefix / "pfx"
+    if not pfx.exists() and not pfx.is_symlink():
+        pfx.symlink_to(".")
+
+
+def build_env(g: Game, cfg: Config) -> dict:
+    env = os.environ.copy()
+    prefix = Path(g.prefix)
+    env.update({
+        "STEAM_COMPAT_DATA_PATH": str(prefix),
+        "STEAM_COMPAT_CLIENT_INSTALL_PATH": str(_steam_root() or prefix),
+        "WINEPREFIX": str(prefix),
+        "PROTONPATH": g.proton,
+        "GAMEID": f"umu-{g.steam_appid}" if g.steam_appid else "umu-default",
+        "STORE": "none",
+        "PROTON_LOG_DIR": str(prefix),
+    })
+    if g.steam_appid:
+        env["SteamAppId"] = env["SteamGameId"] = str(g.steam_appid)
+    if not g.dxvk:
+        env["PROTON_USE_WINED3D"] = "1"
+    if not g.esync:
+        env["PROTON_NO_ESYNC"] = "1"
+    if not g.fsync:
+        env["PROTON_NO_FSYNC"] = "1"
+    if g.nvapi:
+        env["PROTON_ENABLE_NVAPI"] = "1"
+    env.update({k: str(v) for k, v in (g.env or {}).items()})
+    return env
+
+
+def _steam_root() -> Path | None:
+    for p in (HOME / ".local/share/Steam", HOME / ".steam/root", HOME / ".steam/steam"):
+        if p.is_dir():
+            return p
+    return None
+
+
+def build_command(g: Game, cfg: Config, exe: str, args: list[str] | None = None,
+                  verb: str = "waitforexitandrun", wrappers: bool = True) -> list[str]:
+    args = args or []
+    umu = umu_available() if cfg.get("use_umu", True) else None
+    if umu:
+        cmd = [umu, exe, *args]
+    else:
+        cmd = [str(Path(g.proton) / "proton"), verb, exe, *args]
+    if wrappers:
+        if g.gamemode and shutil.which("gamemoderun"):
+            cmd = ["gamemoderun", *cmd]
+        if g.mangohud and shutil.which("mangohud"):
+            cmd = ["mangohud", *cmd]
+    return cmd
+
+
+def wine_binary(g: Game) -> str:
+    for rel in ("files/bin/wine", "dist/bin/wine"):
+        p = Path(g.proton) / rel
+        if p.exists():
+            return str(p)
+    return "wine"
+
+
+def launch_game(g: Game, cfg: Config, wait: bool = False) -> subprocess.Popen:
+    import shlex
+    exe = g.exe
+    if not exe or not Path(exe).exists():
+        raise FileNotFoundError(f"Spouštěcí soubor neexistuje:\n{exe}")
+    cmd = build_command(g, cfg, exe, shlex.split(g.args or ""))
+    log = open(Path(g.prefix) / "herna-last-run.log", "w")
+    log.write("$ " + " ".join(shlex.quote(c) for c in cmd) + "\n\n")
+    log.flush()
+    return subprocess.Popen(cmd, env=build_env(g, cfg), cwd=g.workdir or str(Path(exe).parent),
+                            stdout=log, stderr=subprocess.STDOUT, start_new_session=not wait)
+
+
+def run_and_track(gid: str) -> int:
+    """CLI režim (z ikony v menu): spustí hru, počká a zapíše herní čas."""
+    cfg, lib = Config(), Library()
+    g = lib.games.get(gid)
+    if not g:
+        print(f"Hra {gid} není v knihovně.", file=sys.stderr)
+        return 1
+    start = time.time()
+    proc = launch_game(g, cfg, wait=True)
+    rc = proc.wait()
+    lib.load()  # mohla se mezitím změnit v GUI
+    if gid in lib.games:
+        lib.games[gid].playtime += time.time() - start
+        lib.games[gid].last_played = start
+        lib.save()
+    return rc
+
+
+# --------------------------------------------------------------------------- #
+# Nalezení exe po instalaci
+# --------------------------------------------------------------------------- #
+SKIP_EXE = re.compile(
+    r"(unins|uninst|setup|install|redist|vcredist|vc_redist|dxsetup|dxwebsetup|directx|dotnet|"
+    r"crash|report|update|patch|config|launcherhelper|ue4prereq|prereq|physx|oalinst|helper|"
+    r"cefprocess|webhelper|7z|easyanticheat_setup|register|activation)", re.I)
+SYSTEM_DIRS = ("windows", "programdata", "users/steamuser/appdata",
+               "program files (x86)/internet explorer", "program files/internet explorer",
+               "program files (x86)/windows", "program files/windows", "program files/common files",
+               "program files (x86)/common files", "program files (x86)/steam", "program files/steam")
+
+
+def snapshot_exes(drive_c: Path) -> set[str]:
+    out = set()
+    if not drive_c.is_dir():
+        return out
+    for root, dirs, files in os.walk(drive_c):
+        rel = os.path.relpath(root, drive_c).replace("\\", "/").lower()
+        if any(rel == s or rel.startswith(s + "/") for s in SYSTEM_DIRS):
+            dirs[:] = []
+            continue
+        for f in files:
+            if f.lower().endswith(".exe"):
+                out.add(os.path.join(root, f))
+    return out
+
+
+def rank_exes(paths, hint: str = "") -> list[str]:
+    hint_words = [w for w in re.findall(r"[a-z0-9]+", hint.lower()) if len(w) > 2]
+
+    def score(p: str):
+        name = Path(p).stem.lower()
+        s = 0
+        if SKIP_EXE.search(name):
+            s -= 100
+        if any(w in name for w in hint_words):
+            s += 40
+        if any(w in p.lower() for w in hint_words):
+            s += 10
+        if "launcher" in name:
+            s += 5
+        try:
+            s += min(os.path.getsize(p) / (1 << 20), 60)  # větší exe = spíš hra
+        except OSError:
+            pass
+        s -= p.count(os.sep)  # mělčí cesta je lepší
+        return s
+
+    return sorted(paths, key=score, reverse=True)
+
+
+# --------------------------------------------------------------------------- #
+# Ikony a .desktop
+# --------------------------------------------------------------------------- #
+def extract_exe_icon(exe: str, dest: Path) -> str:
+    """Vytáhne největší ikonu z exe (icoutils). Vrací cestu k PNG nebo ''."""
+    if not (shutil.which("wrestool") and shutil.which("icotool")):
+        return ""
+    import tempfile
+    with tempfile.TemporaryDirectory() as td:
+        subprocess.run(["wrestool", "-x", "-t", "14", "-o", td, exe], capture_output=True)
+        for ico in Path(td).glob("*.ico"):
+            subprocess.run(["icotool", "-x", "-o", td, str(ico)], capture_output=True)
+        pngs = sorted(Path(td).glob("*.png"), key=lambda p: p.stat().st_size, reverse=True)
+        if pngs:
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy(pngs[0], dest)
+            return str(dest)
+    return ""
+
+
+def launcher_command() -> list[str]:
+    exe = shutil.which(APP_ID)
+    if exe:
+        return [exe]
+    main = Path(__file__).resolve().parent.parent / "herna.py"
+    return [sys.executable, str(main)]
+
+
+def _desktop_quote(arg: str) -> str:
+    if re.search(r'[\s"\'\\$`]', arg):
+        return '"' + re.sub(r'(["`$\\])', r"\\\1", arg) + '"'
+    return arg
+
+
+def write_desktop_entry(g: Game, cfg: Config):
+    APPS_DIR.mkdir(parents=True, exist_ok=True)
+    cmd = " ".join(_desktop_quote(a) for a in launcher_command() + ["--run", g.id])
+    comment = g.description[:120].replace("\n", " ") if g.description else "Hra přes Proton (Herna)"
+    content = (
+        "[Desktop Entry]\n"
+        "Type=Application\n"
+        f"Name={g.name}\n"
+        f"Comment={comment}\n"
+        f"Exec={cmd}\n"
+        f"Icon={g.icon or 'applications-games'}\n"
+        f"Path={g.workdir or str(Path(g.exe).parent) if g.exe else ''}\n"
+        "Terminal=false\n"
+        "Categories=Game;\n"
+        f"X-Herna-Id={g.id}\n"
+        "Actions=prefix;\n\n"
+        "[Desktop Action prefix]\n"
+        "Name=Otevřít složku prefixu\n"
+        f"Exec=xdg-open {_desktop_quote(g.prefix)}\n"
+    )
+    g.desktop_file.write_text(content)
+    g.desktop_file.chmod(0o755)
+    if cfg.get("desktop_shortcut"):
+        desk = desktop_dir()
+        if desk:
+            target = desk / g.desktop_file.name
+            target.write_text(content)
+            target.chmod(0o755)
+            subprocess.run(["gio", "set", str(target), "metadata::trusted", "true"],
+                           capture_output=True)
+    if shutil.which("update-desktop-database"):
+        subprocess.run(["update-desktop-database", str(APPS_DIR)], capture_output=True)
+
+
+def desktop_dir() -> Path | None:
+    try:
+        p = Path(subprocess.run(["xdg-user-dir", "DESKTOP"], capture_output=True,
+                                text=True).stdout.strip())
+        return p if p.is_dir() and p != HOME else None
+    except Exception:
+        d = HOME / "Desktop"
+        return d if d.is_dir() else None
+
+
+def remove_desktop_entry(g: Game):
+    g.desktop_file.unlink(missing_ok=True)
+    desk = desktop_dir()
+    if desk:
+        (desk / g.desktop_file.name).unlink(missing_ok=True)
+
+
+# --------------------------------------------------------------------------- #
+# Automatické nalezení spouštěcího souboru
+# --------------------------------------------------------------------------- #
+import struct  # noqa: E402
+
+LNK_SKIP_DIRS = ("windows",)
+
+
+def snapshot_lnks(drive_c: Path) -> set[str]:
+    """Všechny zástupce (.lnk) v prefixu – Start menu, plochy uživatelů, ProgramData."""
+    out = set()
+    if not drive_c.is_dir():
+        return out
+    for root, dirs, files in os.walk(drive_c):
+        rel = os.path.relpath(root, drive_c).replace("\\", "/").lower()
+        if rel.split("/")[0] in LNK_SKIP_DIRS:
+            dirs[:] = []
+            continue
+        for f in files:
+            if f.lower().endswith(".lnk"):
+                out.add(os.path.join(root, f))
+    return out
+
+
+def parse_lnk(path: str) -> dict:
+    """Minimální parser Windows .lnk (MS-SHLLINK). Vrací {target, args, workdir, name}."""
+    try:
+        data = Path(path).read_bytes()
+    except OSError:
+        return {}
+    if len(data) < 0x4C or struct.unpack_from("<I", data, 0)[0] != 0x4C:
+        return {}
+    flags = struct.unpack_from("<I", data, 0x14)[0]
+    pos = 0x4C
+    if flags & 0x01:                                   # HasLinkTargetIDList
+        pos += 2 + struct.unpack_from("<H", data, pos)[0]
+    target = ""
+    if flags & 0x02 and pos + 28 <= len(data):         # HasLinkInfo
+        li = pos
+        li_size, li_hdr, li_flags, _vol, base_off, _net, suf_off = struct.unpack_from("<7I", data, li)
+
+        def cstr(off, wide=False):
+            if wide:
+                end = off
+                while end + 1 < len(data) and data[end:end + 2] != b"\0\0":
+                    end += 2
+                return data[off:end].decode("utf-16-le", "ignore")
+            end = data.find(b"\0", off)
+            return data[off:end].decode("cp1252", "ignore")
+
+        if li_flags & 1:
+            if li_hdr >= 0x24:
+                ub_off = struct.unpack_from("<I", data, li + 28)[0]
+                target = cstr(li + ub_off, True) if ub_off else ""
+            if not target:
+                target = cstr(li + base_off)
+            suffix = cstr(li + suf_off) if suf_off else ""
+            target += suffix
+        pos = li + li_size
+    unicode = bool(flags & 0x80)
+    strings = {}
+    for bit, key in ((0x04, "name"), (0x08, "relpath"), (0x10, "workdir"), (0x20, "args"),
+                     (0x40, "icon")):
+        if flags & bit and pos + 2 <= len(data):
+            n = struct.unpack_from("<H", data, pos)[0]
+            pos += 2
+            if unicode:
+                strings[key] = data[pos:pos + 2 * n].decode("utf-16-le", "ignore")
+                pos += 2 * n
+            else:
+                strings[key] = data[pos:pos + n].decode("cp1252", "ignore")
+                pos += n
+    if not target and strings.get("relpath"):
+        rel = strings["relpath"].replace("\\", "/")
+        target = str((Path(path).parent / rel).resolve())
+    return {"target": target, "args": strings.get("args", ""),
+            "workdir": strings.get("workdir", ""), "name": strings.get("name", "")}
+
+
+def win_to_linux(drive_c: Path, winpath: str) -> str:
+    """C:\\Hry\\X.exe -> <prefix>/drive_c/Hry/X.exe (bez ohledu na velikost písmen)."""
+    if not winpath:
+        return ""
+    if winpath.startswith("/"):
+        return winpath if Path(winpath).exists() else ""
+    m = re.match(r"^([A-Za-z]):[\\/](.*)$", winpath)
+    if not m:
+        return ""
+    letter, rest = m.group(1).lower(), m.group(2).replace("\\", "/")
+    dosdev = drive_c.parent / "dosdevices" / f"{letter}:"
+    base = dosdev.resolve() if dosdev.exists() else (drive_c if letter == "c" else None)
+    if base is None:
+        return ""
+    found = _ci_path(base, rest)
+    return str(found) if found else ""
+
+
+def find_install_dir(new_exes, drive_c: Path) -> str:
+    """Společná složka nově nainstalovaných exe, aspoň na úrovni 'Program Files/<Hra>'."""
+    paths = [p for p in new_exes if not SKIP_EXE.search(Path(p).stem)] or list(new_exes)
+    if not paths:
+        return ""
+    common = Path(os.path.commonpath(paths))
+    if common.is_file():
+        common = common.parent
+    try:
+        rel = common.relative_to(drive_c)
+    except ValueError:
+        return str(common)
+    parts = rel.parts
+    if not parts:                       # instalace rozházená po celém C:
+        return ""
+    if parts[0].lower() in ("program files", "program files (x86)", "games", "gog games") \
+            and len(parts) == 1:
+        return ""
+    return str(common)
+
+
+def gog_play_tasks(folder: Path) -> list[tuple[str, str]]:
+    """goggame-*.info (GOG instalátory) -> [(exe, args)] – primární úloha první."""
+    out = []
+    try:
+        infos = list(folder.glob("goggame-*.info")) + list(folder.glob("*/goggame-*.info"))
+    except OSError:
+        return out
+    for info in infos:
+        try:
+            data = json.loads(info.read_text(errors="ignore"))
+        except Exception:
+            continue
+        tasks = sorted(data.get("playTasks", []), key=lambda t: not t.get("isPrimary"))
+        for t in tasks:
+            if t.get("type") == "FileTask" and t.get("path", "").lower().endswith(".exe"):
+                cand = _ci_path(info.parent, t["path"].replace("\\", "/"))
+                if cand:
+                    out.append((str(cand), t.get("arguments", "")))
+    return out
+
+
+def detect_game_exes(drive_c: Path, before_exes: set, before_lnks: set, hint: str = "",
+                     search_root: str = "") -> tuple[list[dict], str]:
+    """Najde kandidáty na spouštěcí soubor.
+    Vrací ([{path, args, reason, score}], instalační_složka). Seřazeno od nejlepšího."""
+    cands: dict[str, dict] = {}
+
+    def add(path, reason, score, args=""):
+        if not path or not path.lower().endswith(".exe") or not Path(path).is_file():
+            return
+        if SKIP_EXE.search(Path(path).stem) and score < 900:
+            score -= 300
+        c = cands.get(path)
+        if not c or c["score"] < score:
+            cands[path] = {"path": path, "args": args or (c or {}).get("args", ""),
+                           "reason": reason, "score": score}
+
+    if search_root:                                     # už nainstalovaná hra ve složce
+        root = Path(search_root)
+        all_exes = {str(p) for p in root.rglob("*") if p.suffix.lower() == ".exe"} \
+            if root.is_dir() else set()
+        install_dir = str(root)
+        new_exes = all_exes
+        new_lnks: set = set()
+    else:
+        all_exes = snapshot_exes(drive_c)
+        new_exes = all_exes - before_exes
+        new_lnks = snapshot_lnks(drive_c) - before_lnks
+        install_dir = find_install_dir(new_exes, drive_c)
+
+    # 1) zástupci vytvoření instalátorem – nejspolehlivější
+    for lnk in new_lnks:
+        info = parse_lnk(lnk)
+        target = win_to_linux(drive_c, info.get("target", ""))
+        name = Path(lnk).stem
+        if SKIP_EXE.search(name) or not target:
+            continue
+        bonus = 30 if any(w in name.lower() for w in re.findall(r"[a-z0-9]{3,}", hint.lower())) else 0
+        add(target, f"zástupce „{name}“ z instalace", 1000 + bonus, info.get("args", ""))
+        if not install_dir:
+            install_dir = str(Path(target).parent)
+
+    # 2) GOG metadata
+    if install_dir:
+        for exe, args in gog_play_tasks(Path(install_dir)):
+            add(exe, "GOG – hlavní spouštěč", 950, args)
+
+    # 3) exe v instalační složce podle heuristiky
+    pool = [p for p in new_exes if not install_dir or p.startswith(install_dir)] or list(new_exes)
+    ranked = rank_exes(pool, hint)
+    for i, p in enumerate(ranked[:30]):
+        add(p, "v instalační složce" if install_dir else "nový soubor", 500 - i * 10)
+
+    # 4) záloha – cokoliv dalšího v prefixu
+    if not cands:
+        for i, p in enumerate(rank_exes(all_exes, hint)[:30]):
+            add(p, "nalezeno v prefixu", 100 - i)
+
+    return sorted(cands.values(), key=lambda c: c["score"], reverse=True), install_dir
