@@ -10,6 +10,7 @@ VER=$(python3 -c "import re;print(re.search(r'VERSION = \"(.+?)\"',open('herna/c
 [ -d .git ] || { git init -b main; git remote add origin "$REPO"; }
 git add -A
 git commit -m "${2:-Aktualizace $(date '+%d.%m.%Y %H:%M')}" || true
+git pull --rebase origin main 2>/dev/null || true      # změny nahrané odjinud
 git push -u origin main || exit 1
 
 [ "$1" = "kod" ] && exit 0
