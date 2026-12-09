@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Nahraje projekt na GitHub (krovak1/herna).
-#   ./"nahraj na git.sh"            – commit + push
-#   ./"nahraj na git.sh" release    – navíc vydá release s balíčky z dist/
-#                                     (chybějící balíčky dostaví, pokud je k tomu nástroj)
+#   ./"nahraj na git.sh"            – commit + push + release (pokud verze ještě není vydaná)
+#   ./"nahraj na git.sh" release    – vynutí release / přenahraje balíčky
+#   ./"nahraj na git.sh" kod        – jen commit + push
 # Release potřebuje GitHub CLI: sudo dnf install gh && gh auth login
 cd "$(dirname "$(readlink -f "$0")")"
 REPO="https://github.com/krovak1/herna.git"
@@ -12,7 +12,11 @@ git add -A
 git commit -m "${2:-Aktualizace $(date '+%d.%m.%Y %H:%M')}" || true
 git push -u origin main || exit 1
 
-[ "$1" = "release" ] || exit 0
+[ "$1" = "kod" ] && exit 0
+if [ "$1" != "release" ]; then
+    command -v gh >/dev/null || { echo "Release: chybí GitHub CLI (sudo dnf install gh && gh auth login)."; exit 0; }
+    gh release view "v$VER" >/dev/null 2>&1 && { echo "Release v$VER už existuje."; exit 0; }
+fi
 mkdir -p dist
 ls dist/herna-"$VER"-*.rpm   >/dev/null 2>&1 || { command -v rpmbuild >/dev/null && ./build-rpm.sh; }
 ls dist/herna_"$VER"_all.deb >/dev/null 2>&1 || { command -v dpkg-deb >/dev/null && ./build-deb.sh; }
