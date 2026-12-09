@@ -366,6 +366,39 @@ class ProtonDownloadDialog(QDialog):
         super().reject()
 
 
+def ensure_umu(parent, cfg: Config, ask_first=True) -> bool:
+    """Zajistí umu-launcher (stáhne ho, pokud chybí). Vrací True, když je k dispozici."""
+    if core.umu_available():
+        return True
+    if ask_first and ask(parent, core.APP_NAME,
+                         "Pro spolehlivé spouštění her přes Proton je potřeba umu-launcher "
+                         "(stejné prostředí jako ve Steamu – bez něj novější Proton-GE často hned spadne).\n\n"
+                         "Stáhnout ho teď? (malý soubor, jen pro tvého uživatele)") != QMessageBox.StandardButton.Yes:
+        return False
+    dlg = QDialog(parent)
+    dlg.setWindowTitle("Stahuji umu-launcher")
+    lay = QVBoxLayout(dlg)
+    lbl = QLabel("Stahuji umu-launcher z GitHubu…")
+    bar = QProgressBar()
+    lay.addWidget(lbl)
+    lay.addWidget(bar)
+    result = {"ok": False}
+    w = Worker(core.download_umu)
+    w.kw = {"progress": lambda d, t: w.progress.emit(d, t)}
+    w.progress.connect(lambda d, t: (bar.setMaximum(t or 1), bar.setValue(d)))
+    w.done.connect(lambda _p: (result.update(ok=True), dlg.accept()))
+    w.failed.connect(lambda e: (QMessageBox.warning(dlg, core.APP_NAME,
+                                                    f"umu-launcher se nepodařilo stáhnout:\n{e}\n\n"
+                                                    "Případně: sudo dnf install umu-launcher"), dlg.reject()))
+    _workers.add(w)
+    w.start()
+    dlg.exec()
+    if result["ok"]:
+        cfg["use_umu"] = True
+        cfg.save()
+    return result["ok"]
+
+
 # --------------------------------------------------------------------------- #
 # Hledání informací o hře (Steam, GOG, Wikipedie, IGDB)
 # --------------------------------------------------------------------------- #
@@ -885,13 +918,26 @@ class AddGameWizard(QDialog):
     def _mounted(self, res):
         self.loop_dev, self.media_mount = res
         src = self.src_edit.text().strip()
+        is_media = src.startswith("/dev/") or Path(src).suffix.lower() in MEDIA_EXT
+        if is_media and not (self.media_mount and Path(self.media_mount).is_dir()):
+            return self.fail("Disk / ISO se nepodařilo připojit – není z čeho instalovat.")
         if self.media_mount:
-            self.logln(f"Disk připojen: {self.media_mount}")
+            how = "rozbaleno do" if self.loop_dev.startswith("extract:") else "připojeno do"
+            self.logln(f"Disk {how}: {self.media_mount}")
+            try:
+                self.logln("Obsah: " + ", ".join(sorted(p.name for p in Path(self.media_mount).iterdir())[:25]))
+            except OSError as e:
+                self.logln(f"Obsah nelze přečíst: {e}")
             self.installer = core.find_installer(self.media_mount)[0]
         elif Path(src).is_dir():
             self.installer = core.find_installer(src)[0]
         else:
             self.installer = src
+        if self.installer and Path(self.installer).suffix.lower() not in (".exe", ".msi", ".bat"):
+            self.logln(f"„{Path(self.installer).name}“ není spustitelný instalátor.")
+            self.installer = ""
+        if self.installer:
+            self.logln(f"Instalátor: {self.installer}")
         # Prefix si Proton vytvoří sám při prvním spuštění – žádný wineboot předem
         self._prefix_ready(None)
 
@@ -912,6 +958,7 @@ class AddGameWizard(QDialog):
         self.proc.finished.connect(lambda code, _s: on_finish(code))
         self.proc.errorOccurred.connect(lambda e: self.logln(f"Chyba procesu: {e}"))
         self.logln("$ " + " ".join(shlex.quote(c) for c in cmd))
+        self.proc_started = time.time()
         self.proc.start(cmd[0], cmd[1:])
 
     def _prefix_ready(self, code):
@@ -933,7 +980,11 @@ class AddGameWizard(QDialog):
             if not f:
                 return self.fail("Nebyl vybrán instalátor.")
             self.installer = f
+            self.logln(f"Instalátor (vybrán ručně): {f}")
         first = not (Path(g.prefix) / "dosdevices").exists()
+        if core.umu_available() and self.cfg.get("use_umu", True) and \
+                not (core.HOME / ".local/share/umu/steamrt3").exists():
+            self.logln("umu poprvé stahuje Steam Linux Runtime (stovky MB) – první spuštění potrvá déle.")
         self.inst_status.setText(f"Probíhá instalace: {Path(self.installer).name}"
                                  + ("  (první spuštění vytváří prefix – může to chvíli trvat)" if first else ""))
         self.btn_force.setEnabled(True)
@@ -971,6 +1022,7 @@ class AddGameWizard(QDialog):
         dosdev = Path(self.game.prefix) / "dosdevices"
         if not dosdev.is_dir():
             return
+        dev = dev if dev.startswith("/dev/") else ""
         for name, target in (("d:", mount), ("d::", dev)):
             link = dosdev / name
             if link.is_symlink() or link.exists():
@@ -994,7 +1046,15 @@ class AddGameWizard(QDialog):
 
     def _installer_exited(self, code):
         """Instalátor skončil – počkat, až doběhnou i jeho podprocesy (wineserver -w)."""
-        self.logln(f"Instalátor skončil (kód {code}), čekám na dokončení podprocesů…")
+        took = time.time() - getattr(self, "proc_started", time.time())
+        self.logln(f"Instalátor skončil (kód {code}) po {took:.0f} s.")
+        new = core.snapshot_exes(self.game.drive_c) - (self.before or set())
+        if took < 8 and code != 0 and not new:
+            self.save_log()
+            return self.fail(f"Instalátor se ukončil hned po spuštění (kód {code}).\n\n"
+                             "Podívej se do logu níže – obvykle chybí Proton, soubor nejde spustit, "
+                             f"nebo je poškozený.\nLog: {Path(self.game.prefix) / 'herna-install.log'}")
+        self.logln("Čekám na dokončení podprocesů instalátoru…")
         ws = core.wineserver_binary(self.game)
         if not ws:
             return self.installer_finished()
@@ -1054,6 +1114,7 @@ class AddGameWizard(QDialog):
 
     def goto_exe_page(self, existing=False):
         g = self.game
+        self.save_log()
         self.exe_list.clear()
         src = self.src_edit.text().strip()
         if existing:
@@ -1183,15 +1244,26 @@ class AddGameWizard(QDialog):
                                         "Použít ji jako prefix (např. pro existující prefix)?") \
                         != QMessageBox.StandardButton.Yes:
                     return
+            if self.cfg.get("use_umu", True) and not core.umu_available():
+                ensure_umu(self, self.cfg)
             self.goto(3)
             self.start_install()
         elif i == 4:
             self.finish()
 
+    def save_log(self):
+        try:
+            p = Path(self.game.prefix) / "herna-install.log"
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(self.log.toPlainText())
+        except OSError:
+            pass
+
     def fail(self, msg):
         self.inst_status.setText("Chyba")
         self.inst_bar.setRange(0, 1)
         self.logln(f"\n!!! {msg}")
+        self.save_log()
         self.btn_back.setEnabled(True)
         QMessageBox.critical(self, "Herna", msg)
 
@@ -1397,9 +1469,17 @@ class SettingsDialog(QDialog):
         hint = QLabel("Tip: ~/.local/share/Steam/compatibilitytools.d → Proton uvidí i Steam.")
         hint.setObjectName("muted")
         form.addRow("", hint)
-        self.umu = QCheckBox("Spouštět přes umu-launcher, pokud je nainstalován")
+        self.umu = QCheckBox("Spouštět přes umu-launcher (doporučeno)")
         self.umu.setChecked(cfg.get("use_umu", True))
-        form.addRow("", self.umu)
+        umu_row = QHBoxLayout()
+        umu_row.addWidget(self.umu, 1)
+        self.umu_state = QLabel("✔ " + core.umu_available() if core.umu_available() else "není nainstalován")
+        self.umu_state.setObjectName("muted")
+        bu = QPushButton("Stáhnout / aktualizovat umu")
+        bu.clicked.connect(self.get_umu)
+        umu_row.addWidget(bu)
+        form.addRow("", umu_row)
+        form.addRow("", self.umu_state)
         self.desk = QCheckBox("Vytvářet ikony i na ploše")
         self.desk.setChecked(cfg.get("desktop_shortcut", False))
         form.addRow("", self.desk)
@@ -1475,6 +1555,13 @@ class SettingsDialog(QDialog):
         bb.accepted.connect(self.save)
         bb.rejected.connect(self.reject)
         lay.addWidget(bb)
+
+    def get_umu(self):
+        if core.umu_available() and not core.shutil.which("umu-run"):
+            (core.UMU_DIR / "umu-run").unlink(missing_ok=True)
+        if ensure_umu(self, self.cfg, ask_first=False):
+            self.umu_state.setText("✔ " + core.umu_available())
+            self.umu.setChecked(True)
 
     def _dir_row(self, value):
         w = QWidget()
@@ -1744,6 +1831,8 @@ class MainWindow(QMainWindow):
                                      "Na Windows lze pouze procházet knihovnu."))
         elif not core.find_protons(cfg):
             QTimer.singleShot(400, self.first_run)
+        elif cfg.get("use_umu", True) and not core.umu_available():
+            QTimer.singleShot(600, lambda: (ensure_umu(self, self.cfg), self.statusBar().showMessage(self._status_text())))
 
     # ---------- obecné ----------
     def _mtime(self):
@@ -1793,7 +1882,8 @@ class MainWindow(QMainWindow):
         if ask(self, core.APP_NAME, "Nenašel jsem žádný Proton.\n"
                                 "Stáhnout teď nejnovější Proton-GE?") == QMessageBox.StandardButton.Yes:
             ProtonDownloadDialog(self.cfg, self).exec()
-            self.statusBar().showMessage(self._status_text())
+        ensure_umu(self, self.cfg)
+        self.statusBar().showMessage(self._status_text())
 
     # ---------- drag & drop ----------
     def dragEnterEvent(self, e):

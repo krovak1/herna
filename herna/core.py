@@ -17,7 +17,7 @@ from pathlib import Path
 
 APP_NAME = "Herna"
 APP_ID = "herna"
-VERSION = "1.2.2"
+VERSION = "1.2.3"
 
 HOME = Path.home()
 XDG_CONFIG = Path(os.environ.get("XDG_CONFIG_HOME", HOME / ".config"))
@@ -407,34 +407,116 @@ def _mountpoint_of(dev: str) -> str:
     return lines[0] if lines else ""
 
 
+def _run_all(cmd: list[str], timeout=60) -> tuple[int, str]:
+    """Spustí příkaz a vrátí (kód, stdout+stderr)."""
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        return r.returncode, (r.stdout + r.stderr).strip()
+    except Exception as e:  # noqa
+        return 1, str(e)
+
+
+def _block_tree(dev: str) -> list[dict]:
+    """Zařízení + jeho oddíly: [{dev, fstype, mount}]"""
+    try:
+        data = json.loads(_run(["lsblk", "-J", "-o", "NAME,FSTYPE,MOUNTPOINT", dev]))
+    except Exception:
+        return [{"dev": dev, "fstype": "", "mount": _mountpoint_of(dev)}]
+    out = []
+
+    def walk(nodes):
+        for n in nodes:
+            out.append({"dev": "/dev/" + n["name"], "fstype": n.get("fstype") or "",
+                        "mount": n.get("mountpoint") or ""})
+            walk(n.get("children") or [])
+    walk(data.get("blockdevices", []))
+    return out
+
+
 def mount_device(dev: str) -> str:
-    mp = _mountpoint_of(dev)
-    if mp:
-        return mp
-    out = _run(["udisksctl", "mount", "-b", dev], 60)
-    m = re.search(r" at (.+?)\.?$", out.strip())
-    return m.group(1) if m else _mountpoint_of(dev)
+    """Připojí zařízení (nebo jeho oddíl s filesystémem). Vrací mountpoint, při chybě výjimku."""
+    tree = _block_tree(dev)
+    for b in tree:
+        if b["mount"]:
+            return b["mount"]
+    errors = []
+    for b in sorted(tree, key=lambda b: not b["fstype"]):   # nejdřív ty s filesystémem
+        code, out = _run_all(["udisksctl", "mount", "-b", b["dev"]], 60)
+        m = re.search(r" at (.+?)\.?$", out.splitlines()[-1] if out else "")
+        if code == 0 and m:
+            return m.group(1)
+        mp = _mountpoint_of(b["dev"])
+        if mp:
+            return mp
+        errors.append(f"{b['dev']} ({b['fstype'] or 'bez FS'}): {out}")
+    raise RuntimeError("Disk se nepodařilo připojit:\n" + "\n".join(errors))
 
 
 def mount_iso(iso: str) -> tuple[str, str]:
-    """Připojí ISO přes udisks (bez roota). Vrací (loop_dev, mountpoint)."""
-    if not shutil.which("udisksctl"):
-        raise RuntimeError("Chybí udisksctl (balíček udisks2).")
-    out = _run(["udisksctl", "loop-setup", "-r", "-f", iso], 60)
-    m = re.search(r"(/dev/loop\d+)", out)
-    if not m:
-        raise RuntimeError(f"ISO se nepodařilo připojit:\n{out}")
-    loop = m.group(1)
-    for _ in range(20):           # desktop často připojí sám
-        mp = _mountpoint_of(loop)
-        if mp:
-            return loop, mp
-        time.sleep(0.3)
-    return loop, mount_device(loop)
+    """Připojí ISO přes udisks (bez roota). Vrací (loop_dev, mountpoint).
+    Když to nejde, zkusí ISO rozbalit (7z / bsdtar) – pak loop_dev začíná 'extract:'."""
+    errors = []
+    if shutil.which("udisksctl"):
+        loop = ""
+        code, out = _run_all(["losetup", "-j", iso])        # už připojené?
+        m = re.match(r"(/dev/loop\d+)", out) if code == 0 else None
+        if m:
+            loop = m.group(1)
+        else:
+            code, out = _run_all(["udisksctl", "loop-setup", "-r", "-f", iso], 60)
+            m = re.search(r"(/dev/loop\d+)", out)
+            if m:
+                loop = m.group(1)
+            else:
+                errors.append(f"udisksctl loop-setup: {out}")
+        if loop:
+            for _ in range(20):                               # KDE často připojí samo
+                for b in _block_tree(loop):
+                    if b["mount"]:
+                        return loop, b["mount"]
+                time.sleep(0.3)
+            try:
+                return loop, mount_device(loop)
+            except RuntimeError as e:
+                errors.append(str(e))
+                unmount_iso(loop)
+    else:
+        errors.append("Chybí udisksctl (balíček udisks2).")
+    # záloha: rozbalení ISO
+    dest = HOME / ".cache" / APP_ID / "iso" / slugify(Path(iso).stem)
+    if extract_iso(iso, dest):
+        return "extract:" + str(dest), str(dest)
+    raise RuntimeError("ISO se nepodařilo připojit ani rozbalit.\n\n" + "\n".join(errors)
+                       + "\n\nTip: nainstaluj p7zip (sudo dnf install p7zip p7zip-plugins) – "
+                         "Herna pak ISO umí rozbalit, nebo ISO připoj ručně a přetáhni do Herny složku.")
+
+
+def extract_iso(iso: str, dest: Path) -> bool:
+    tool = shutil.which("7z") or shutil.which("7za") or shutil.which("7zz")
+    if dest.exists():
+        shutil.rmtree(dest, ignore_errors=True)
+    dest.mkdir(parents=True, exist_ok=True)
+    if tool:
+        code, _ = _run_all([tool, "x", "-y", f"-o{dest}", iso], 3600)
+    elif shutil.which("bsdtar"):
+        code, _ = _run_all(["bsdtar", "-xf", iso, "-C", str(dest)], 3600)
+    else:
+        return False
+    if code == 0 and any(dest.iterdir()):
+        return True
+    shutil.rmtree(dest, ignore_errors=True)
+    return False
 
 
 def unmount_iso(loop: str):
-    subprocess.run(["udisksctl", "unmount", "-b", loop], capture_output=True)
+    if not loop:
+        return
+    if loop.startswith("extract:"):
+        shutil.rmtree(loop[len("extract:"):], ignore_errors=True)
+        return
+    for b in reversed(_block_tree(loop)):
+        if b["mount"]:
+            subprocess.run(["udisksctl", "unmount", "-b", b["dev"]], capture_output=True)
     subprocess.run(["udisksctl", "loop-delete", "-b", loop], capture_output=True)
 
 
@@ -493,8 +575,43 @@ WIN_MSIEXEC = "C:\\windows\\system32\\msiexec.exe"
 WIN_WINECFG = "C:\\windows\\system32\\winecfg.exe"
 
 
+UMU_DIR = DATA_DIR / "umu"
+UMU_RELEASES = "https://api.github.com/repos/Open-Wine-Components/umu-launcher/releases/latest"
+
+
 def umu_available() -> str | None:
-    return shutil.which("umu-run")
+    """umu-run ze systému, jinak verze stažená Hernou."""
+    local = UMU_DIR / "umu-run"
+    return shutil.which("umu-run") or (str(local) if local.is_file() else None)
+
+
+def download_umu(progress=None) -> str:
+    """Stáhne umu-launcher (zipapp, potřebuje jen python3) do ~/.local/share/herna/umu."""
+    rel = http_json(UMU_RELEASES)
+    asset = next((a for a in rel.get("assets", []) if a["name"].endswith("zipapp.tar")), None)
+    if not asset:
+        raise RuntimeError("V releasu umu-launcher chybí zipapp.")
+    UMU_DIR.mkdir(parents=True, exist_ok=True)
+    tmp = UMU_DIR / asset["name"]
+    req = urllib.request.Request(asset["browser_download_url"], headers={"User-Agent": UA})
+    with urllib.request.urlopen(req, timeout=60) as r, open(tmp, "wb") as f:
+        total, done = int(r.headers.get("Content-Length") or 0), 0
+        while chunk := r.read(1 << 18):
+            f.write(chunk)
+            done += len(chunk)
+            if progress:
+                progress(done, total)
+    with tarfile.open(tmp) as tar:
+        member = next((m for m in tar.getmembers() if Path(m.name).name == "umu-run" and m.isfile()), None)
+        if not member:
+            raise RuntimeError("V archivu umu-launcher chybí umu-run.")
+        data = tar.extractfile(member).read()
+    tmp.unlink(missing_ok=True)
+    target = UMU_DIR / "umu-run"
+    target.write_bytes(data)
+    target.chmod(0o755)
+    (UMU_DIR / "version").write_text(rel.get("tag_name", ""))
+    return str(target)
 
 
 def prepare_prefix(prefix: Path):

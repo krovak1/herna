@@ -14,7 +14,7 @@ License:        MIT
 BuildArch:      noarch
 Source0:        herna-%{version}.tar.gz
 Requires:       python3 python3-pyqt6 udisks2 util-linux
-Recommends:     umu-launcher icoutils winetricks gamemode mangohud
+Recommends:     icoutils winetricks gamemode mangohud
 %global __brp_mangle_shebangs %{nil}
 %description
 Přetáhni instalátor, ISO nebo vlož disk – Herna vytvoří Proton prefix,
