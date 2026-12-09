@@ -4,7 +4,14 @@ Jednoduchý správce Windows her pro Linux přes **Proton / Proton-GE** – Lutr
 
 ## Co umí
 - **Přetáhni** instalátor (.exe/.msi), **ISO** nebo složku do okna, nebo **vlož disk** (Herna ho sama pozná a nabídne instalaci).
-- Najde hru ve Steam databázi → stáhne **obal, popis, žánr** a **hodnocení ProtonDB**.
+- Najde informace o hře – **obal, popis, žánr, vývojář, datum vydání** – i u her, které **nejsou na Steamu**:
+  - **Steam** + hodnocení **ProtonDB**
+  - **GOG** – starší a DRM-free hry (bez klíče)
+  - **Wikipedie / Wikidata** – i hry mimo obchody, popis česky, pokud existuje (bez klíče)
+  - **IGDB** – největší herní databáze (volitelně, klíč zdarma na dev.twitch.tv)
+  - **SteamGridDB** – hezké obaly skoro ke všemu (volitelně, klíč zdarma)
+  - Pokud hra na Steamu existuje (Wikidata/IGDB znají Steam ID, nebo sedí přesný název), načte se i hodnocení ProtonDB.
+  - Informace jdou kdykoliv změnit tlačítkem „Info o hře…“ a obal lze nastavit vlastní.
 - Podle hodnocení **doporučí verzi Protonu** (dá se změnit). Proton-GE stáhne přímo z GitHubu.
 - Vytvoří prefix, připojí ISO bez hesla (udisks) jako **mechaniku D:**, umí **výměnu disků** u vícediskových her.
 - Po instalaci **sám najde spouštěcí soubor** v instalační složce hry – podle zástupců (.lnk), které vytvořil instalátor, GOG metadat (`goggame-*.info`) a hodnocení .exe (odinstalátory, redisty a launchery bokem). Převezme i parametry ze zástupce. V Nastavení hry je tlačítko „Najít automaticky“.

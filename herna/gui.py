@@ -20,7 +20,7 @@ from PyQt6.QtWidgets import (
     QProgressBar, QPushButton, QRadioButton, QScrollArea, QSizePolicy, QSplitter,
     QStackedWidget, QTabWidget, QTextBrowser, QToolButton, QVBoxLayout, QWidget)
 
-from . import core
+from . import core, metadata
 from .core import Config, Game, Library
 
 MEDIA_EXT = {".iso", ".img"}
@@ -367,6 +367,226 @@ class ProtonDownloadDialog(QDialog):
 
 
 # --------------------------------------------------------------------------- #
+# Hledání informací o hře (Steam, GOG, Wikipedie, IGDB)
+# --------------------------------------------------------------------------- #
+SOURCE_COLORS = {"steam": "#1b6fb3", "gog": "#8a3fc7", "wiki": "#5f6b78", "igdb": "#9147ff"}
+
+
+class MetaSearchWidget(QWidget):
+    """Název + výsledky ze všech databází + náhled. self.details = vybraný detail."""
+    changed = pyqtSignal()
+
+    def __init__(self, cfg: Config, parent=None):
+        super().__init__(parent)
+        self.cfg = cfg
+        self.details: dict = {}
+        self._req = 0
+        self.timer = QTimer(self, singleShot=True, interval=600)
+        self.timer.timeout.connect(self.search)
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        left = QVBoxLayout()
+        left.addWidget(QLabel("Název hry:"))
+        row = QHBoxLayout()
+        self.name_edit = QLineEdit()
+        self.name_edit.textEdited.connect(lambda: self.timer.start())
+        self.name_edit.returnPressed.connect(self.search)
+        bs = QPushButton("🔍 Hledat")
+        bs.clicked.connect(self.search)
+        row.addWidget(self.name_edit, 1)
+        row.addWidget(bs)
+        left.addLayout(row)
+        srcs = ", ".join(metadata.SOURCE_LABEL[s] for s in metadata.enabled_sources(cfg))
+        self.src_label = QLabel(f"Hledám v databázích: {srcs}")
+        self.src_label.setObjectName("muted")
+        left.addWidget(self.src_label)
+        self.results = QListWidget()
+        self.results.setObjectName("plain")
+        self.results.setIconSize(QSize(46, 62))
+        self.results.currentItemChanged.connect(self.pick)
+        left.addWidget(self.results, 1)
+        self.no_match = QCheckBox("Nenašlo se – pokračovat bez informací (jen název)")
+        self.no_match.toggled.connect(self._no_match)
+        left.addWidget(self.no_match)
+        lay.addLayout(left, 3)
+
+        right = QVBoxLayout()
+        self.cover = QLabel()
+        self.cover.setFixedSize(160, 240)
+        self.cover.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.cover.setObjectName("panel")
+        top = QHBoxLayout()
+        top.addWidget(self.cover)
+        top.addStretch()
+        right.addLayout(top)
+        self.info = QTextBrowser()
+        self.info.setOpenExternalLinks(True)
+        right.addWidget(self.info, 1)
+        lay.addLayout(right, 2)
+
+    def set_name(self, name: str):
+        self.name_edit.setText(name)
+
+    def name(self) -> str:
+        return self.name_edit.text().strip()
+
+    def _no_match(self, on):
+        self.results.setEnabled(not on)
+        if on:
+            self.details = {}
+            self.info.setHtml("<i>Hra se přidá jen s názvem. Informace můžeš doplnit později "
+                              "tlačítkem „Info o hře“.</i>")
+            self.cover.setPixmap(rounded(placeholder_cover(self.name() or "?", 160, 240), 8))
+        self.changed.emit()
+
+    def search(self):
+        term = self.name()
+        if len(term) < 2:
+            return
+        self._req += 1
+        req = self._req
+        self.results.clear()
+        self.results.addItem("Hledám…")
+        run_bg(metadata.search_all, term, self.cfg,
+               on_done=lambda res, req=req: self._show(res, req),
+               on_fail=lambda e: (self.results.clear(), self.results.addItem(f"Nelze hledat: {e}")))
+
+    def _show(self, res, req):
+        if req != self._req:
+            return
+        items, errors = res
+        self.results.clear()
+        for it in items:
+            src = metadata.SOURCE_LABEL.get(it["source"], it["source"])
+            year = f"  ({it['year']})" if it.get("year") else ""
+            li = QListWidgetItem(f"{it['name']}{year}\n{src}")
+            li.setData(Qt.ItemDataRole.UserRole, it)
+            li.setForeground(QColor(self.palette().text().color()))
+            li.setIcon(QIcon(self._badge({"wiki": "Wiki"}.get(it["source"], src), it["source"])))
+            self.results.addItem(li)
+            if it.get("thumb"):
+                run_bg(core.http_get, it["thumb"], on_done=lambda d, li=li: self._thumb(li, d))
+        if not items:
+            msg = "Nic nenalezeno – zkus jiný (třeba anglický) název, nebo pokračuj bez informací."
+            if errors:
+                msg += "\nNedostupné: " + ", ".join(metadata.SOURCE_LABEL.get(k, k) for k in errors)
+            self.results.addItem(msg)
+            return
+        if errors:
+            self.src_label.setText("Některé databáze neodpověděly: "
+                                   + ", ".join(metadata.SOURCE_LABEL.get(k, k) for k in errors))
+        self.results.setCurrentRow(0)
+
+    def _badge(self, text, source) -> QPixmap:
+        pm = QPixmap(46, 62)
+        pm.fill(QColor(SOURCE_COLORS.get(source, "#666")))
+        p = QPainter(pm)
+        p.setPen(QColor("white"))
+        f = QFont()
+        f.setPointSize(7)
+        f.setBold(True)
+        p.setFont(f)
+        p.drawText(pm.rect(), Qt.AlignmentFlag.AlignCenter | Qt.TextFlag.TextWordWrap, text)
+        p.end()
+        return rounded(pm, 5)
+
+    def _thumb(self, li, data):
+        pm = QPixmap()
+        if pm.loadFromData(QByteArray(data)):
+            try:
+                pm = pm.scaled(46, 62, Qt.AspectRatioMode.KeepAspectRatioByExpanding,
+                               Qt.TransformationMode.SmoothTransformation).copy(0, 0, 46, 62)
+                li.setIcon(QIcon(rounded(pm, 5)))
+            except RuntimeError:
+                pass
+
+    def pick(self, cur, _prev=None):
+        hit = cur.data(Qt.ItemDataRole.UserRole) if cur else None
+        if not hit:
+            return
+        self.details = {}
+        self.changed.emit()
+        self.info.setHtml("<i>Načítám informace…</i>")
+        key = (hit["source"], str(hit["id"]))
+        run_bg(metadata.details, hit, self.cfg, on_done=lambda d, key=key: self._detail(d, key),
+               on_fail=lambda e: self.info.setPlainText(f"Chyba: {e}"))
+
+    def _detail(self, d, key):
+        cur = self.results.currentItem()
+        hit = cur.data(Qt.ItemDataRole.UserRole) if cur else None
+        if not hit or (hit["source"], str(hit["id"])) != key:
+            return
+        self.details = d
+        summ = d.get("protondb") or {}
+        tier = (summ.get("trendingTier") or summ.get("tier") or "").lower()
+        src = metadata.SOURCE_LABEL.get(d["source"], d["source"])
+        html = f"<h3>{d.get('name', '')}</h3>"
+        if tier:
+            html += f"{tier_badge(tier)}<br><small>{core.TIER_CZ.get(tier, ('', '', ''))[2]}</small>"
+        elif not d.get("steam_appid"):
+            html += "<small>Hra není na Steamu → bez hodnocení ProtonDB (použije se Proton-GE).</small>"
+        if d.get("description"):
+            html += f"<p>{d['description']}</p>"
+        meta = [("Žánr", ", ".join(d.get("genres", []))), ("Vývojář", ", ".join(d.get("developers", []))),
+                ("Vydáno", d.get("release", ""))]
+        html += "<p>" + "<br>".join(f"<b>{k}:</b> {v}" for k, v in meta if v) + "</p>"
+        links = []
+        if d.get("url"):
+            links.append(f'<a href="{d["url"]}">{src}</a>')
+        if d.get("steam_appid"):
+            links.append(f'<a href="https://www.protondb.com/app/{d["steam_appid"]}">ProtonDB</a>')
+        if links:
+            html += "<p>" + " · ".join(links) + "</p>"
+        self.info.setHtml(html)
+        self.cover.setPixmap(rounded(placeholder_cover(d.get("name", "?"), 160, 240), 8))
+        urls = [d.get("cover_url"), d.get("cover_fallback"), d.get("header_url")]
+        run_bg(self._first_image, urls, on_done=self._set_cover)
+        self.changed.emit()
+
+    @staticmethod
+    def _first_image(urls):
+        for u in [u for u in urls if u]:
+            try:
+                data = core.http_get(u, 15)
+                if len(data) > 2000:
+                    return data
+            except Exception:
+                pass
+        return b""
+
+    def _set_cover(self, data):
+        pm = QPixmap()
+        if data and pm.loadFromData(QByteArray(data)):
+            pm = pm.scaled(160, 240, Qt.AspectRatioMode.KeepAspectRatioByExpanding,
+                           Qt.TransformationMode.SmoothTransformation)
+            x = max(0, (pm.width() - 160) // 2)
+            self.cover.setPixmap(rounded(pm.copy(x, 0, 160, 240), 8))
+
+
+class MetaSearchDialog(QDialog):
+    """Najít / změnit informace u hry, která už je v knihovně."""
+
+    def __init__(self, g: Game, cfg: Config, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle(f"Info o hře – {g.name}")
+        self.resize(860, 560)
+        lay = QVBoxLayout(self)
+        self.w = MetaSearchWidget(cfg, self)
+        self.w.no_match.setText("Ponechat bez informací")
+        lay.addWidget(self.w, 1)
+        self.keep_name = QCheckBox(f"Ponechat můj název „{g.name}“")
+        lay.addWidget(self.keep_name)
+        bb = QDialogButtonBox(QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel)
+        czech_buttons(bb)
+        bb.button(QDialogButtonBox.StandardButton.Save).setText("Použít")
+        bb.accepted.connect(self.accept)
+        bb.rejected.connect(self.reject)
+        lay.addWidget(bb)
+        self.w.set_name(g.name)
+        QTimer.singleShot(50, self.w.search)
+
+
+# --------------------------------------------------------------------------- #
 # Průvodce přidáním hry
 # --------------------------------------------------------------------------- #
 class AddGameWizard(QDialog):
@@ -378,16 +598,12 @@ class AddGameWizard(QDialog):
         self.setWindowTitle("Přidat hru")
         self.resize(820, 620)
         self.game = Game(id=core.new_game_id(), name="", prefix="")
-        self.details: dict = {}
-        self.summary: dict = {}
         self.loop_dev = ""
         self.media_mount = ""
         self.installer = ""
         self.before: set | None = None
         self.before_lnk: set = set()
         self.proc: QProcess | None = None
-        self.search_timer = QTimer(self, singleShot=True, interval=500)
-        self.search_timer.timeout.connect(self.do_search)
 
         root = QVBoxLayout(self)
         self.header = QLabel()
@@ -528,106 +744,14 @@ class AddGameWizard(QDialog):
 
     # ---------- stránka 2: hra ----------
     def _page_game(self):
-        w = QWidget()
-        lay = QHBoxLayout(w)
-        left = QVBoxLayout()
-        left.addWidget(QLabel("Název hry:"))
-        self.name_edit = QLineEdit()
-        self.name_edit.textEdited.connect(lambda: self.search_timer.start())
-        left.addWidget(self.name_edit)
-        left.addWidget(QLabel("Nalezeno ve Steam databázi (kvůli obalu, popisu a ProtonDB):"))
-        self.results = QListWidget()
-        self.results.setObjectName("plain")
-        self.results.setIconSize(QSize(120, 45))
-        self.results.currentItemChanged.connect(self.pick_result)
-        left.addWidget(self.results, 1)
-        self.no_match = QCheckBox("Hra není na Steamu – pokračovat bez informací")
-        self.no_match.toggled.connect(lambda on: self.results.setEnabled(not on))
-        left.addWidget(self.no_match)
-        lay.addLayout(left, 3)
-
-        right = QVBoxLayout()
-        self.info_img = QLabel()
-        self.info_img.setFixedSize(300, 140)
-        self.info_img.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.info_img.setObjectName("panel")
-        right.addWidget(self.info_img)
-        self.info_text = QTextBrowser()
-        self.info_text.setOpenExternalLinks(True)
-        right.addWidget(self.info_text, 1)
-        lay.addLayout(right, 2)
-        self.stack.addWidget(w)
+        self.meta = MetaSearchWidget(self.cfg, self)
+        self.name_edit = self.meta.name_edit
+        self.results = self.meta.results
+        self.no_match = self.meta.no_match
+        self.stack.addWidget(self.meta)
 
     def do_search(self):
-        term = self.name_edit.text().strip()
-        if len(term) < 2:
-            return
-        self.results.clear()
-        self.results.addItem("Hledám…")
-        run_bg(core.steam_search, term, on_done=self._show_results,
-               on_fail=lambda e: (self.results.clear(), self.results.addItem(f"Nelze hledat: {e}")))
-
-    def _show_results(self, items):
-        self.results.clear()
-        if not items:
-            self.results.addItem("Nic nenalezeno – uprav název nebo pokračuj bez informací.")
-            return
-        for it in items:
-            li = QListWidgetItem(it["name"])
-            li.setData(Qt.ItemDataRole.UserRole, it)
-            self.results.addItem(li)
-            if it["image"]:
-                run_bg(core.http_get, it["image"],
-                       on_done=lambda data, li=li: self._set_thumb(li, data))
-        self.results.setCurrentRow(0)
-
-    def _set_thumb(self, li, data):
-        pm = QPixmap()
-        pm.loadFromData(QByteArray(data))
-        try:
-            li.setIcon(QIcon(pm))
-        except RuntimeError:
-            pass
-
-    def pick_result(self, cur, _prev=None):
-        it = cur.data(Qt.ItemDataRole.UserRole) if cur else None
-        if not it:
-            return
-        appid = it["id"]
-        self.info_text.setHtml("<i>Načítám informace a hodnocení ProtonDB…</i>")
-
-        def fetch():
-            return appid, core.steam_details(appid), core.protondb_summary(appid)
-
-        run_bg(fetch, on_done=self._show_details,
-               on_fail=lambda e: self.info_text.setPlainText(f"Chyba: {e}"))
-
-    def _show_details(self, res):
-        appid, det, summ = res
-        cur = self.results.currentItem()
-        if not cur or (cur.data(Qt.ItemDataRole.UserRole) or {}).get("id") != appid:
-            return
-        self.details, self.summary = det, summ
-        self.game.steam_appid = appid
-        tier = (summ.get("trendingTier") or summ.get("tier") or "").lower()
-        self.game.protondb_tier = tier
-        tip = core.TIER_CZ.get(tier, ("", "", ""))[2]
-        html = f"<h3>{det.get('name', '')}</h3>{tier_badge(tier)}<br><small>{tip}</small>"
-        if det:
-            html += (f"<p>{det.get('description', '')}</p>"
-                     f"<p><b>Žánr:</b> {', '.join(det.get('genres', []))}<br>"
-                     f"<b>Vývojář:</b> {', '.join(det.get('developers', []))}<br>"
-                     f"<b>Vydáno:</b> {det.get('release', '')}</p>")
-        html += f'<p><a href="https://www.protondb.com/app/{appid}">Otevřít na ProtonDB</a></p>'
-        self.info_text.setHtml(html)
-        if det.get("header"):
-            run_bg(core.http_get, det["header"], on_done=self._set_header)
-
-    def _set_header(self, data):
-        pm = QPixmap()
-        pm.loadFromData(QByteArray(data))
-        self.info_img.setPixmap(pm.scaled(300, 140, Qt.AspectRatioMode.KeepAspectRatio,
-                                          Qt.TransformationMode.SmoothTransformation))
+        self.meta.search()
 
     # ---------- stránka 3: proton + prefix ----------
     def _page_proton(self):
@@ -676,7 +800,7 @@ class AddGameWizard(QDialog):
         self.proton_combo.clear()
         for p in protons:
             self.proton_combo.addItem(f"{p.name}   [{p.source}]", p.path)
-        rec, text = core.recommend_proton(self.summary, protons, self.cfg)
+        rec, text = core.recommend_proton(self.meta.details.get("protondb") or {}, protons, self.cfg)
         self.rec_label.setText(("🎮 " if rec else "⚠️ ") + text)
         target = select_path or (rec.path if rec else "")
         idx = self.proton_combo.findData(target)
@@ -737,11 +861,8 @@ class AddGameWizard(QDialog):
         g.name = self.name_edit.text().strip() or "Hra"
         g.proton = self.proton_combo.currentData() or ""
         g.prefix = self.prefix_edit.text().strip()
-        if self.details:
-            g.description = self.details.get("description", "")
-            g.genres = self.details.get("genres", [])
-            g.developers = self.details.get("developers", [])
-            g.release = self.details.get("release", "")
+        d = {} if self.no_match.isChecked() else self.meta.details
+        metadata.apply_details(g, d)
         self.btn_next.setEnabled(False)
         self.btn_back.setEnabled(False)
         self.logln(f"Hra: {g.name}\nProton: {g.proton}\nPrefix: {g.prefix}\n")
@@ -749,8 +870,8 @@ class AddGameWizard(QDialog):
             core.prepare_prefix(Path(g.prefix))
         except Exception as e:
             return self.fail(f"Nelze vytvořit prefix: {e}")
-        if g.steam_appid:
-            run_bg(core.download_cover, g.steam_appid, core.COVERS_DIR / g.id,
+        if d:
+            run_bg(metadata.fetch_cover, d, core.COVERS_DIR / g.id,
                    on_done=lambda p: setattr(g, "cover", p or g.cover))
         src = self.src_edit.text().strip()
         if src.startswith("/dev/") or Path(src).suffix.lower() in MEDIA_EXT:
@@ -944,8 +1065,8 @@ class AddGameWizard(QDialog):
             g.args = it.data(Qt.ItemDataRole.UserRole + 1)
         icon_path = core.ICONS_DIR / f"{g.id}.png"
         g.icon = core.extract_exe_icon(g.exe, icon_path)
-        if not g.icon and g.cover and Path(g.cover).exists():
-            img = QImage(g.cover)
+        img = QImage(g.cover) if (not g.icon and g.cover and Path(g.cover).exists()) else QImage()
+        if not img.isNull():
             side = min(img.width(), img.height())
             img = img.copy((img.width() - side) // 2, (img.height() - side) // 2, side, side)
             core.ICONS_DIR.mkdir(parents=True, exist_ok=True)
@@ -995,9 +1116,10 @@ class AddGameWizard(QDialog):
             if not self.name_edit.text().strip():
                 QMessageBox.warning(self, "Herna", "Zadej název hry.")
                 return
-            if self.no_match.isChecked():
-                self.summary, self.details, self.game.steam_appid = {}, {}, 0
-                self.game.protondb_tier = ""
+            if not self.no_match.isChecked() and not self.meta.details and self.results.currentItem() \
+                    and self.results.currentItem().data(Qt.ItemDataRole.UserRole):
+                QMessageBox.information(self, "Herna", "Chvilku – ještě se načítají informace o hře.")
+                return
             self.prefix_edit.setText(str(Path(self.cfg["prefix_dir"]) /
                                          core.slugify(self.name_edit.text())))
             self.fill_protons()
@@ -1077,6 +1199,18 @@ class GameSettingsDialog(QDialog):
         pr.addWidget(self.proton, 1)
         pr.addWidget(bd)
         form.addRow("Proton:", pr)
+        cr = QHBoxLayout()
+        self.cover_path = g.cover
+        self.cover_lbl = QLabel(Path(g.cover).name if g.cover else "výchozí")
+        self.cover_lbl.setObjectName("muted")
+        bc = QPushButton("Vybrat obrázek…")
+        bc.clicked.connect(self.pick_cover)
+        bcr = QPushButton("Zrušit")
+        bcr.clicked.connect(lambda: (setattr(self, "cover_path", ""), self.cover_lbl.setText("výchozí")))
+        cr.addWidget(self.cover_lbl, 1)
+        cr.addWidget(bc)
+        cr.addWidget(bcr)
+        form.addRow("Obal:", cr)
         self.appid = QLineEdit(str(g.steam_appid or ""))
         self.appid.setPlaceholderText("Steam AppID (pro ProtonDB a protonfixes)")
         form.addRow("Steam AppID:", self.appid)
@@ -1110,6 +1244,18 @@ class GameSettingsDialog(QDialog):
                                            "Programy (*.exe *.bat);;Vše (*)")
         if f:
             self.exe.setText(f)
+
+    def pick_cover(self):
+        f, _ = QFileDialog.getOpenFileName(self, "Obrázek obalu (nejlépe na výšku 2:3)", str(core.HOME),
+                                           "Obrázky (*.jpg *.jpeg *.png *.webp)")
+        if f:
+            core.COVERS_DIR.mkdir(parents=True, exist_ok=True)
+            for old in core.COVERS_DIR.glob(self.g.id + ".*"):
+                old.unlink(missing_ok=True)
+            dest = core.COVERS_DIR / (self.g.id + Path(f).suffix.lower())
+            shutil.copy(f, dest)
+            self.cover_path = str(dest)
+            self.cover_lbl.setText(Path(f).name)
 
     def auto_exe(self):
         g = self.g
@@ -1145,6 +1291,7 @@ class GameSettingsDialog(QDialog):
             g.exe = self.exe.text()
             g.workdir = str(Path(g.exe).parent)
         g.args = self.args.text()
+        g.cover = self.cover_path
         g.proton = self.proton.currentData() or g.proton
         try:
             g.steam_appid = int(self.appid.text() or 0)
@@ -1236,6 +1383,41 @@ class SettingsDialog(QDialog):
         pl.addLayout(row)
         self.default_proton = cfg.get("default_proton", "")
         tabs.addTab(pw, "Proton")
+
+        dbw = QWidget()
+        dl = QVBoxLayout(dbw)
+        dl.addWidget(QLabel("Kde hledat informace o hrách (obal, popis, žánr):"))
+        self.src_checks = {}
+        on = cfg.get("meta_sources", metadata.DEFAULT_SOURCES)
+        for key, text in (("steam", "Steam – hry ze Steamu, hodnocení ProtonDB"),
+                          ("gog", "GOG – hlavně starší a DRM-free hry"),
+                          ("wiki", "Wikipedie / Wikidata – i hry mimo obchody, popis česky, pokud existuje"),
+                          ("igdb", "IGDB – největší herní databáze (vyžaduje klíč níže)")):
+            c = QCheckBox(text)
+            c.setChecked(key in on)
+            self.src_checks[key] = c
+            dl.addWidget(c)
+        f2 = QFormLayout()
+        self.igdb_id = QLineEdit(cfg.get("igdb_client_id", ""))
+        self.igdb_secret = QLineEdit(cfg.get("igdb_client_secret", ""))
+        self.igdb_secret.setEchoMode(QLineEdit.EchoMode.Password)
+        self.sgdb = QLineEdit(cfg.get("steamgriddb_key", ""))
+        self.sgdb.setEchoMode(QLineEdit.EchoMode.Password)
+        f2.addRow("IGDB Client ID:", self.igdb_id)
+        f2.addRow("IGDB Client Secret:", self.igdb_secret)
+        f2.addRow("SteamGridDB API klíč:", self.sgdb)
+        dl.addLayout(f2)
+        help_ = QLabel('IGDB: zdarma na <a href="https://dev.twitch.tv/console/apps">dev.twitch.tv</a> '
+                       '(Register Application → Client ID + New Secret).<br>'
+                       'SteamGridDB: zdarma na <a href="https://www.steamgriddb.com/profile/preferences/api">'
+                       'steamgriddb.com</a> – hezké obaly skoro ke všem hrám.<br>'
+                       'Klíče se ukládají jen do ~/.config/herna/config.json.')
+        help_.setOpenExternalLinks(True)
+        help_.setWordWrap(True)
+        help_.setObjectName("muted")
+        dl.addWidget(help_)
+        dl.addStretch()
+        tabs.addTab(dbw, "Databáze her")
         self.refresh()
 
         bb = QDialogButtonBox(QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel)
@@ -1301,6 +1483,10 @@ class SettingsDialog(QDialog):
             "desktop_shortcut": self.desk.isChecked(),
             "theme": self.theme.currentData(),
             "default_proton": self.default_proton,
+            "meta_sources": [k for k, c in self.src_checks.items() if c.isChecked()],
+            "igdb_client_id": self.igdb_id.text().strip(),
+            "igdb_client_secret": self.igdb_secret.text().strip(),
+            "steamgriddb_key": self.sgdb.text().strip(),
         })
         self.cfg.save()
         self.accept()
@@ -1354,6 +1540,7 @@ class DetailPanel(QWidget):
         self.meta = QLabel()
         self.meta.setWordWrap(True)
         self.meta.setTextFormat(Qt.TextFormat.RichText)
+        self.meta.setOpenExternalLinks(True)
         lay.addWidget(self.meta)
         self.play = QPushButton("▶  Hrát")
         self.play.setObjectName("play")
@@ -1365,7 +1552,7 @@ class DetailPanel(QWidget):
                 ("🍷 Winecfg", lambda: self.main.winecfg(self.g)),
                 ("🧪 Winetricks", lambda: self.main.winetricks(self.g)),
                 ("▶ Spustit .exe v prefixu…", lambda: self.main.run_in_prefix(self.g)),
-                ("🔄 Obnovit info", lambda: self.main.refresh_info(self.g)),
+                ("🔎 Info o hře…", lambda: self.main.refresh_info(self.g)),
                 ("📄 Log", lambda: self.main.show_log(self.g)),
                 ("🗑 Odebrat", lambda: self.main.remove_game(self.g))]
         for i, (t, fn) in enumerate(btns):
@@ -1404,7 +1591,9 @@ class DetailPanel(QWidget):
             f"<b>Naposledy:</b> {last}<br>"
             + (f"<b>Žánr:</b> {', '.join(g.genres)}<br>" if g.genres else "")
             + (f"<b>Vývojář:</b> {', '.join(g.developers)}<br>" if g.developers else "")
-            + (f"<b>Vydáno:</b> {g.release}" if g.release else ""))
+            + (f"<b>Vydáno:</b> {g.release}<br>" if g.release else "")
+            + (f'<a href="{g.meta_url}">{metadata.SOURCE_LABEL.get(g.meta_source, "Web")}</a>'
+               if g.meta_url else ""))
         self.desc.setText(g.description or "")
 
 
@@ -1665,28 +1854,30 @@ class MainWindow(QMainWindow):
     def refresh_info(self, g: Game):
         if not g:
             return
-        if not g.steam_appid:
-            QMessageBox.information(self, core.APP_NAME, "Hra nemá Steam AppID – doplň ho v Nastavení hry.")
+        d = MetaSearchDialog(g, self.cfg, self)
+        if not d.exec():
             return
+        det = {} if d.w.no_match.isChecked() else d.w.details
+        if not det:
+            return
+        if not d.keep_name.isChecked() and det.get("name"):
+            g.name = det["name"]
+        metadata.apply_details(g, det)
+        self.lib.save()
+        self.refresh()
+        self.statusBar().showMessage("Stahuji obal…")
 
-        def fetch():
-            det = core.steam_details(g.steam_appid)
-            summ = core.protondb_summary(g.steam_appid)
-            cover = core.download_cover(g.steam_appid, core.COVERS_DIR / g.id)
-            return det, summ, cover
-
-        def done(res):
-            det, summ, cover = res
-            if det:
-                g.description, g.genres = det["description"], det["genres"]
-                g.developers, g.release = det["developers"], det["release"]
-            g.protondb_tier = (summ.get("trendingTier") or summ.get("tier") or g.protondb_tier or "").lower()
-            g.cover = cover or g.cover
-            self.lib.save()
+        def done(path):
+            if path:
+                g.cover = path
+                self.lib.save()
+            if g.desktop_file.exists():
+                core.write_desktop_entry(g, self.cfg)
             self.refresh()
-            self.statusBar().showMessage("Informace aktualizovány.", 4000)
+            self.statusBar().showMessage("Informace o hře aktualizovány.", 4000)
 
-        run_bg(fetch, on_done=done, on_fail=lambda e: QMessageBox.warning(self, core.APP_NAME, e))
+        run_bg(metadata.fetch_cover, det, core.COVERS_DIR / g.id, on_done=done,
+               on_fail=lambda e: self.statusBar().showMessage(f"Obal se nepodařilo stáhnout: {e}", 6000))
 
     def show_log(self, g: Game):
         if not g:
@@ -1724,7 +1915,7 @@ class MainWindow(QMainWindow):
         g = self.lib.games.get(it.data(Qt.ItemDataRole.UserRole))
         m = QMenu(self)
         for text, fn in (("▶ Hrát", self.play), ("⚙ Nastavení", self.edit_game),
-                         ("📁 Složka prefixu", self.open_prefix), ("🍷 Winecfg", self.winecfg),
+                         ("📁 Složka prefixu", self.open_prefix), ("🍷 Winecfg", self.winecfg), ("🔎 Info o hře…", self.refresh_info),
                          ("🔗 Znovu vytvořit ikonu v menu", lambda g: core.write_desktop_entry(g, self.cfg)),
                          ("🗑 Odebrat", self.remove_game)):
             a = m.addAction(text)

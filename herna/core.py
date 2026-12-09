@@ -17,7 +17,7 @@ from pathlib import Path
 
 APP_NAME = "Herna"
 APP_ID = "herna"
-VERSION = "1.1.0"
+VERSION = "1.2.0"
 
 HOME = Path.home()
 XDG_CONFIG = Path(os.environ.get("XDG_CONFIG_HOME", HOME / ".config"))
@@ -85,6 +85,10 @@ DEFAULT_CONFIG = {
     "use_umu": True,                 # pokud je umu-run k dispozici
     "desktop_shortcut": False,       # ikona i na plochu
     "theme": "dark",
+    "meta_sources": ["steam", "gog", "wiki", "igdb"],   # databáze her
+    "igdb_client_id": "",
+    "igdb_client_secret": "",
+    "steamgriddb_key": "",
 }
 
 
@@ -99,6 +103,10 @@ class Config(dict):
     def save(self):
         CONFIG_DIR.mkdir(parents=True, exist_ok=True)
         CONFIG_FILE.write_text(json.dumps(self, indent=2, ensure_ascii=False))
+        try:
+            CONFIG_FILE.chmod(0o600)   # obsahuje i API klíče
+        except OSError:
+            pass
 
 
 # --------------------------------------------------------------------------- #
@@ -116,6 +124,9 @@ class Game:
     env: dict = field(default_factory=dict)
     steam_appid: int = 0
     protondb_tier: str = ""
+    meta_source: str = ""            # steam / gog / wiki / igdb
+    meta_id: str = ""
+    meta_url: str = ""
     description: str = ""
     genres: list = field(default_factory=list)
     developers: list = field(default_factory=list)
