@@ -892,8 +892,8 @@ class AddGameWizard(QDialog):
             self.installer = core.find_installer(src)[0]
         else:
             self.installer = src
-        self.inst_status.setText("Vytvářím prefix (první spuštění trvá déle)…")
-        self.run_proton("wineboot", ["-u"], self._prefix_ready, verb="run")
+        # Prefix si Proton vytvoří sám při prvním spuštění – žádný wineboot předem
+        self._prefix_ready(None)
 
     def run_proton(self, exe, args, on_finish, verb="waitforexitandrun"):
         g = self.game
@@ -905,7 +905,7 @@ class AddGameWizard(QDialog):
         self.proc = QProcess(self)
         self.proc.setProcessEnvironment(penv)
         self.proc.setProcessChannelMode(QProcess.ProcessChannelMode.MergedChannels)
-        if exe not in ("wineboot",) and Path(exe).exists():
+        if Path(exe).exists():
             self.proc.setWorkingDirectory(str(Path(exe).parent))
         self.proc.readyReadStandardOutput.connect(
             lambda: self.logln(bytes(self.proc.readAllStandardOutput()).decode("utf-8", "replace")))
@@ -915,10 +915,11 @@ class AddGameWizard(QDialog):
         self.proc.start(cmd[0], cmd[1:])
 
     def _prefix_ready(self, code):
-        self.logln(f"Prefix připraven (kód {code}).")
         g = self.game
+        if code is not None:
+            self.logln(f"Proces skončil (kód {code}).")
         if self.media_mount:
-            self.set_drive_d(self.media_mount, self.loop_dev or self.src_edit.text())
+            self.watch_drive_d()
         if self.before is None:
             self.before = core.snapshot_exes(g.drive_c)
             self.before_lnk = core.snapshot_lnks(g.drive_c)
@@ -932,13 +933,36 @@ class AddGameWizard(QDialog):
             if not f:
                 return self.fail("Nebyl vybrán instalátor.")
             self.installer = f
-        self.inst_status.setText(f"Probíhá instalace: {Path(self.installer).name}")
+        first = not (Path(g.prefix) / "dosdevices").exists()
+        self.inst_status.setText(f"Probíhá instalace: {Path(self.installer).name}"
+                                 + ("  (první spuštění vytváří prefix – může to chvíli trvat)" if first else ""))
         self.btn_force.setEnabled(True)
         self.btn_swap.setEnabled(True)
         if self.installer.lower().endswith(".msi"):
-            self.run_proton("msiexec", ["/i", self.installer], lambda c: self.installer_finished())
+            self.run_proton(core.WIN_MSIEXEC, ["/i", self.installer], lambda c: self.installer_finished())
         else:
             self.run_proton(self.installer, [], lambda c: self.installer_finished())
+
+    def watch_drive_d(self):
+        """Až Proton vytvoří prefix (dosdevices), namapuje disk jako D:."""
+        dosdev = Path(self.game.prefix) / "dosdevices"
+        if dosdev.is_dir():
+            self.set_drive_d(self.media_mount, self.loop_dev or self.src_edit.text())
+            return
+        if not hasattr(self, "_drive_timer"):
+            self._drive_timer = QTimer(self, interval=250)
+            self._drive_tries = 0
+
+            def tick():
+                self._drive_tries += 1
+                if (Path(self.game.prefix) / "dosdevices").is_dir():
+                    self._drive_timer.stop()
+                    self.set_drive_d(self.media_mount, self.loop_dev or self.src_edit.text())
+                elif self._drive_tries > 2400:          # ~10 min
+                    self._drive_timer.stop()
+            self._drive_timer.timeout.connect(tick)
+        self._drive_tries = 0
+        self._drive_timer.start()
 
     def set_drive_d(self, mount: str, dev: str = ""):
         dosdev = Path(self.game.prefix) / "dosdevices"
@@ -1826,7 +1850,7 @@ class MainWindow(QMainWindow):
 
     def winecfg(self, g: Game):
         if g:
-            self._proton_tool(g, "winecfg")
+            self._proton_tool(g, core.WIN_WINECFG)
 
     def winetricks(self, g: Game):
         if not g:
@@ -1847,7 +1871,7 @@ class MainWindow(QMainWindow):
                                            "Programy (*.exe *.msi *.bat);;Vše (*)")
         if f:
             if f.lower().endswith(".msi"):
-                self._proton_tool(g, "msiexec", ["/i", f])
+                self._proton_tool(g, core.WIN_MSIEXEC, ["/i", f])
             else:
                 self._proton_tool(g, f)
 

@@ -17,7 +17,7 @@ from pathlib import Path
 
 APP_NAME = "Herna"
 APP_ID = "herna"
-VERSION = "1.2.0"
+VERSION = "1.2.1"
 
 HOME = Path.home()
 XDG_CONFIG = Path(os.environ.get("XDG_CONFIG_HOME", HOME / ".config"))
@@ -489,6 +489,10 @@ def _ci_path(root: Path, rel: str) -> Path | None:
 # --------------------------------------------------------------------------- #
 # Spouštění
 # --------------------------------------------------------------------------- #
+WIN_MSIEXEC = "C:\\windows\\system32\\msiexec.exe"
+WIN_WINECFG = "C:\\windows\\system32\\winecfg.exe"
+
+
 def umu_available() -> str | None:
     return shutil.which("umu-run")
 

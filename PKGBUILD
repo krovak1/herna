@@ -1,6 +1,6 @@
 # Maintainer: Marek Chromý <marekchromy@seznam.cz>
 pkgname=herna
-pkgver=1.2.0
+pkgver=1.2.1
 pkgrel=1
 pkgdesc="Jednoduchý správce Windows her a prefixů pro Proton-GE (instalace z ISO/disku/instalátoru, ProtonDB, ikony v menu)"
 arch=('any')
