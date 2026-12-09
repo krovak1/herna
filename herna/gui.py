@@ -938,10 +938,13 @@ class AddGameWizard(QDialog):
                                  + ("  (první spuštění vytváří prefix – může to chvíli trvat)" if first else ""))
         self.btn_force.setEnabled(True)
         self.btn_swap.setEnabled(True)
+        # visící procesy z dřívějšího pokusu (např. wineboot) by Proton zablokovaly
+        if (Path(g.prefix) / "dosdevices").exists() and core.kill_prefix(g):
+            self.logln("Ukončeny staré Wine procesy v prefixu.")
         if self.installer.lower().endswith(".msi"):
-            self.run_proton(core.WIN_MSIEXEC, ["/i", self.installer], lambda c: self.installer_finished())
+            self.run_proton(core.WIN_MSIEXEC, ["/i", self.installer], self._installer_exited)
         else:
-            self.run_proton(self.installer, [], lambda c: self.installer_finished())
+            self.run_proton(self.installer, [], self._installer_exited)
 
     def watch_drive_d(self):
         """Až Proton vytvoří prefix (dosdevices), namapuje disk jako D:."""
@@ -989,9 +992,31 @@ class AddGameWizard(QDialog):
         except Exception as e:
             QMessageBox.warning(self, "Výměna disku", str(e))
 
+    def _installer_exited(self, code):
+        """Instalátor skončil – počkat, až doběhnou i jeho podprocesy (wineserver -w)."""
+        self.logln(f"Instalátor skončil (kód {code}), čekám na dokončení podprocesů…")
+        ws = core.wineserver_binary(self.game)
+        if not ws:
+            return self.installer_finished()
+        self.inst_status.setText("Dokončuji instalaci…")
+        penv = QProcessEnvironment()
+        for k, v in core.wineserver_env(self.game).items():
+            penv.insert(k, v)
+        self.proc = QProcess(self)
+        self.proc.setProcessEnvironment(penv)
+        self.proc.finished.connect(lambda *_: self.installer_finished())
+        self.proc.errorOccurred.connect(lambda *_: self.installer_finished())
+        self.proc.start(ws, ["-w"])
+
     def installer_finished(self):
+        if self.stack.currentIndex() == 4:
+            return
         if self.proc and self.proc.state() != QProcess.ProcessState.NotRunning:
-            self.proc.finished.disconnect()
+            try:
+                self.proc.finished.disconnect()
+                self.proc.errorOccurred.disconnect()
+            except TypeError:
+                pass
         self.btn_force.setEnabled(False)
         self.btn_swap.setEnabled(False)
         self.goto_exe_page()
@@ -1181,6 +1206,7 @@ class AddGameWizard(QDialog):
                     != QMessageBox.StandardButton.Yes:
                 return
             self.proc.kill()
+            core.kill_prefix(self.game)
         self.cleanup()
         super().reject()
 
@@ -1940,6 +1966,8 @@ class MainWindow(QMainWindow):
         m = QMenu(self)
         for text, fn in (("▶ Hrát", self.play), ("⚙ Nastavení", self.edit_game),
                          ("📁 Složka prefixu", self.open_prefix), ("🍷 Winecfg", self.winecfg), ("🔎 Info o hře…", self.refresh_info),
+                         ("⏹ Ukončit procesy v prefixu", lambda g: (core.kill_prefix(g),
+                          self.statusBar().showMessage("Procesy v prefixu ukončeny.", 4000))),
                          ("🔗 Znovu vytvořit ikonu v menu", lambda g: core.write_desktop_entry(g, self.cfg)),
                          ("🗑 Odebrat", self.remove_game)):
             a = m.addAction(text)
@@ -1971,7 +1999,31 @@ def install_czech(app: QApplication):
             break
 
 
+def install_excepthook():
+    """Neošetřená chyba = hláška + log, ne tiché ukončení aplikace."""
+    import sys as _sys
+    log = core.DATA_DIR / "herna-error.log"
+
+    def hook(etype, value, tb):
+        text = "".join(traceback.format_exception(etype, value, tb))
+        _sys.__stderr__.write(text)
+        try:
+            core.DATA_DIR.mkdir(parents=True, exist_ok=True)
+            with open(log, "a") as f:
+                f.write(time.strftime("\n--- %Y-%m-%d %H:%M:%S ---\n") + text)
+        except OSError:
+            pass
+        if QApplication.instance():
+            box = QMessageBox(QMessageBox.Icon.Critical, core.APP_NAME,
+                              f"Nastala chyba:\n{value}\n\nPodrobnosti jsou v {log}")
+            box.setDetailedText(text)
+            box.exec()
+
+    _sys.excepthook = hook
+
+
 def main(argv) -> int:
+    install_excepthook()
     app = QApplication(argv)
     app.setApplicationName(core.APP_NAME)
     install_czech(app)

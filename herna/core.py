@@ -17,7 +17,7 @@ from pathlib import Path
 
 APP_NAME = "Herna"
 APP_ID = "herna"
-VERSION = "1.2.1"
+VERSION = "1.2.2"
 
 HOME = Path.home()
 XDG_CONFIG = Path(os.environ.get("XDG_CONFIG_HOME", HOME / ".config"))
@@ -552,6 +552,33 @@ def build_command(g: Game, cfg: Config, exe: str, args: list[str] | None = None,
         if g.mangohud and shutil.which("mangohud"):
             cmd = ["mangohud", *cmd]
     return cmd
+
+
+def wineserver_binary(g: Game) -> str:
+    for rel in ("files/bin/wineserver", "dist/bin/wineserver"):
+        p = Path(g.proton) / rel
+        if p.exists():
+            return str(p)
+    return shutil.which("wineserver") or ""
+
+
+def wineserver_env(g: Game) -> dict:
+    env = os.environ.copy()
+    env["WINEPREFIX"] = str(Path(g.prefix) / "pfx")
+    return env
+
+
+def kill_prefix(g: Game) -> bool:
+    """Ukončí všechny Wine procesy v prefixu (visící wineboot, instalátor, hru)."""
+    ws = wineserver_binary(g)
+    if not ws or not (Path(g.prefix) / "pfx").exists():
+        return False
+    try:
+        subprocess.run([ws, "-k"], env=wineserver_env(g), timeout=15,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        return True
+    except Exception:
+        return False
 
 
 def wine_binary(g: Game) -> str:
