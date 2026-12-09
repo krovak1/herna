@@ -322,7 +322,7 @@ class ProtonDownloadDialog(QDialog):
         if rels:
             self.list.setCurrentRow(0)
             self.btn_dl.setEnabled(True)
-        self.status.setText(f"Cíl: {self.cfg['proton_download_dir']}")
+        self.status.setText(f"Cíl: {self.cfg['proton_download_dir']}   •   architektura: {core.host_arch()}")
 
     def download(self):
         it = self.list.currentItem()
@@ -1577,9 +1577,12 @@ class SettingsDialog(QDialog):
 
     def refresh(self):
         self.plist.clear()
-        for p in core.find_protons(self.cfg):
+        for p in core.find_protons(self.cfg, include_incompatible=True):
             star = "★ " if p.path == self.default_proton else ""
-            it = QListWidgetItem(f"{star}{p.name}   [{p.source}]   {p.path}")
+            warn = "" if p.compatible else f"   ⚠ pro {p.arch.upper()} – na tomto PC nejde spustit, smaž ho"
+            it = QListWidgetItem(f"{star}{p.name}   [{p.source}]{warn}   {p.path}")
+            if not p.compatible:
+                it.setForeground(QColor("#e05555"))
             it.setData(Qt.ItemDataRole.UserRole, p)
             self.plist.addItem(it)
 
@@ -1591,7 +1594,11 @@ class SettingsDialog(QDialog):
     def set_default(self):
         it = self.plist.currentItem()
         if it:
-            self.default_proton = it.data(Qt.ItemDataRole.UserRole).path
+            p = it.data(Qt.ItemDataRole.UserRole)
+            if not p.compatible:
+                QMessageBox.warning(self, "Herna", f"{p.name} je pro {p.arch} – na tomto počítači nepoběží.")
+                return
+            self.default_proton = p.path
             self.refresh()
 
     def add_dir(self):
@@ -1831,6 +1838,8 @@ class MainWindow(QMainWindow):
                                      "Na Windows lze pouze procházet knihovnu."))
         elif not core.find_protons(cfg):
             QTimer.singleShot(400, self.first_run)
+        elif any(not p.compatible for p in core.find_protons(cfg, include_incompatible=True)):
+            QTimer.singleShot(500, self.warn_bad_protons)
         elif cfg.get("use_umu", True) and not core.umu_available():
             QTimer.singleShot(600, lambda: (ensure_umu(self, self.cfg), self.statusBar().showMessage(self._status_text())))
 
@@ -1877,6 +1886,28 @@ class MainWindow(QMainWindow):
 
     def select(self, cur, _prev=None):
         self.detail.show_game(self.lib.games.get(cur.data(Qt.ItemDataRole.UserRole)) if cur else None)
+
+    def warn_bad_protons(self):
+        bad = [p for p in core.find_protons(self.cfg, include_incompatible=True) if not p.compatible]
+        names = "\n".join(f"• {p.name} ({p.arch}) – {p.path}" for p in bad)
+        if ask(self, core.APP_NAME, f"Tyto verze Protonu jsou pro jinou architekturu a na tomto počítači "
+                                    f"nepoběží (proto instalace hned končila):\n\n{names}\n\n"
+                                    "Smazat je a stáhnout správnou verzi?") == QMessageBox.StandardButton.Yes:
+            for p in bad:
+                if p.source != "Steam (oficiální)":
+                    shutil.rmtree(p.path, ignore_errors=True)
+            for g in self.lib.games.values():          # hry s neplatným Protonem
+                if any(g.proton == p.path for p in bad):
+                    g.proton = ""
+            self.lib.save()
+            ProtonDownloadDialog(self.cfg, self).exec()
+            good = core.latest_ge(core.find_protons(self.cfg))
+            if good:
+                for g in self.lib.games.values():
+                    if not g.proton:
+                        g.proton = good.path
+                self.lib.save()
+            self.refresh()
 
     def first_run(self):
         if ask(self, core.APP_NAME, "Nenašel jsem žádný Proton.\n"

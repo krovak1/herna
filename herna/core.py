@@ -17,7 +17,7 @@ from pathlib import Path
 
 APP_NAME = "Herna"
 APP_ID = "herna"
-VERSION = "1.2.3"
+VERSION = "1.2.4"
 
 HOME = Path.home()
 XDG_CONFIG = Path(os.environ.get("XDG_CONFIG_HOME", HOME / ".config"))
@@ -213,6 +213,11 @@ class ProtonBuild:
     name: str
     path: str
     source: str  # "Herna", "Steam", "Steam (oficiální)", "vlastní"
+    arch: str = ""
+
+    @property
+    def compatible(self) -> bool:
+        return not self.arch or self.arch == host_arch() or (self.arch == "i386" and host_arch() == "x86_64")
 
     @property
     def is_ge(self) -> bool:
@@ -235,7 +240,13 @@ def proton_search_dirs(cfg: Config) -> list[tuple[Path, str]]:
     return dirs
 
 
-def find_protons(cfg: Config) -> list[ProtonBuild]:
+def find_protons(cfg: Config, include_incompatible: bool = False) -> list[ProtonBuild]:
+    """Nalezené Protony; ty pro jinou architekturu (ARM na x64) jen s include_incompatible."""
+    allp = _find_all_protons(cfg)
+    return allp if include_incompatible else [p for p in allp if p.compatible]
+
+
+def _find_all_protons(cfg: Config) -> list[ProtonBuild]:
     found: dict[str, ProtonBuild] = {}
     for d, src in proton_search_dirs(cfg):
         if not d.is_dir():
@@ -245,7 +256,7 @@ def find_protons(cfg: Config) -> list[ProtonBuild]:
                 if (sub / "proton").is_file():
                     real = str(sub.resolve())
                     if real not in found:
-                        found[real] = ProtonBuild(sub.name, str(sub), src)
+                        found[real] = ProtonBuild(sub.name, str(sub), src, proton_arch(str(sub)))
             except OSError:
                 pass
     return sorted(found.values(), key=lambda p: _version_key(p.name), reverse=True)
@@ -256,10 +267,57 @@ def latest_ge(protons: list[ProtonBuild]) -> ProtonBuild | None:
     return ge[0] if ge else (protons[0] if protons else None)
 
 
+ARCH_ALIASES = {"x86_64": ("x86_64", "amd64", "x64"), "aarch64": ("aarch64", "arm64", "armv8")}
+ELF_MACHINE = {0x3E: "x86_64", 0xB7: "aarch64", 0x03: "i386"}
+
+
+def host_arch() -> str:
+    import platform
+    m = platform.machine().lower()
+    return "aarch64" if m in ARCH_ALIASES["aarch64"] else "x86_64" if m in ARCH_ALIASES["x86_64"] else m
+
+
+def asset_arch(name: str) -> str:
+    low = name.lower()
+    for arch, names in ARCH_ALIASES.items():
+        if any(n in low for n in names):
+            return arch
+    return ""
+
+
+def pick_asset(assets: list[dict], arch: str | None = None) -> dict | None:
+    """Archiv Protonu pro architekturu tohoto počítače (ne ARM na x64 a naopak)."""
+    arch = arch or host_arch()
+    tars = [a for a in assets if a["name"].endswith((".tar.gz", ".tar.xz", ".tar.zst"))]
+    exact = [a for a in tars if asset_arch(a["name"]) == arch]
+    neutral = [a for a in tars if not asset_arch(a["name"])]
+    return (exact or neutral or [None])[0]
+
+
+def binary_arch(path: Path) -> str:
+    try:
+        with open(path, "rb") as f:
+            head = f.read(20)
+        if head[:4] != b"\x7fELF":
+            return ""
+        return ELF_MACHINE.get(int.from_bytes(head[18:20], "little"), "?")
+    except OSError:
+        return ""
+
+
+def proton_arch(path: str) -> str:
+    for rel in ("files/bin/wineserver", "files/bin/wine64", "files/bin/wine", "dist/bin/wineserver",
+                "dist/bin/wine64", "dist/bin/wine"):
+        a = binary_arch(Path(path) / rel)
+        if a:
+            return a
+    return ""
+
+
 def fetch_ge_releases() -> list[dict]:
     out = []
     for rel in http_json(GE_RELEASES):
-        asset = next((a for a in rel.get("assets", []) if a["name"].endswith(".tar.gz")), None)
+        asset = pick_asset(rel.get("assets", []))
         if asset:
             out.append({"tag": rel["tag_name"], "url": asset["browser_download_url"],
                         "size": asset.get("size", 0), "date": rel.get("published_at", "")[:10]})
@@ -285,6 +343,8 @@ def download_proton(url: str, dest_dir: Path, progress=None, cancelled=lambda: F
                 progress(done, total)
     with tarfile.open(tmp) as tar:
         top = tar.getnames()[0].split("/")[0]
+        if top and (dest_dir / top).exists():       # stará / jiná architektura stejného jména
+            shutil.rmtree(dest_dir / top, ignore_errors=True)
         members = [m for m in tar.getmembers()
                    if not (m.name.startswith("/") or ".." in Path(m.name).parts)]
         try:
