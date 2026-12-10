@@ -1990,14 +1990,95 @@ class MainWindow(QMainWindow):
         if g:
             subprocess.Popen(["xdg-open", g.prefix])
 
-    def _proton_tool(self, g: Game, exe: str, args=None):
-        cmd = core.build_command(g, self.cfg, exe, args or [], verb="run", wrappers=False)
-        subprocess.Popen(cmd, env=core.build_env(g, self.cfg), start_new_session=True,
-                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    # ---------- nástroje v prefixu (winecfg, exe, msi) ----------
+    def _wine_env(self, g: Game) -> dict:
+        env = core.build_env(g, self.cfg)
+        env["WINEPREFIX"] = str(Path(g.prefix) / "pfx")
+        for k in ("STEAM_COMPAT_DATA_PATH", "PROTONPATH", "GAMEID", "STORE"):
+            env.pop(k, None)
+        env.setdefault("WINEDEBUG", "-all")
+        return env
+
+    def _attempts(self, g: Game, exe: str, args: list, prefer_wine: bool) -> list:
+        """Seznam pokusů (popis, příkaz, prostředí) v pořadí, v jakém se zkusí."""
+        proton = ("umu" if core.umu_available() and self.cfg.get("use_umu", True) else "Proton",
+                  core.build_command(g, self.cfg, exe, args, verb="run", wrappers=False),
+                  core.build_env(g, self.cfg))
+        wine_bin = core.wine_binary(g)
+        wine = ("Wine z Protonu", [wine_bin, exe, *args], self._wine_env(g)) \
+            if wine_bin != "wine" or shutil.which("wine") else None
+        order = [wine, proton] if prefer_wine else [proton, wine]
+        return [a for a in order if a]
+
+    def _proton_tool(self, g: Game, exe: str, args=None, label: str = "", cwd: str = "",
+                     prefer_wine: bool = False):
+        if not g:
+            return
+        if not g.proton or not Path(g.proton, "proton").exists():
+            QMessageBox.warning(self, core.APP_NAME, "Hra nemá platný Proton – vyber ho v Nastavení hry.")
+            return
+        if not (Path(g.prefix) / "pfx" / "drive_c").is_dir():
+            QMessageBox.warning(self, core.APP_NAME, "Prefix ještě neexistuje (hra nebyla nainstalována).")
+            return
+        label = label or Path(exe.replace("\\", "/")).name
+        log = Path(g.prefix) / "herna-tool.log"
+        attempts = self._attempts(g, exe, list(args or []), prefer_wine)
+        cwd = cwd or (str(Path(exe).parent) if Path(exe).is_file() else str(g.drive_c))
+        self.statusBar().showMessage(f"Spouštím {label}…", 8000)
+        self._run_attempt(g, attempts, 0, label, cwd, log)
+
+    def _run_attempt(self, g, attempts, i, label, cwd, log):
+        name, cmd, env = attempts[i]
+        try:
+            with open(log, "w" if i == 0 else "a") as f:
+                f.write(f"\n=== {label} – pokus {i + 1}: {name} ===\n$ "
+                        + " ".join(shlex.quote(c) for c in cmd) + f"\n(cwd: {cwd})\n\n")
+        except OSError:
+            pass
+        proc = QProcess(self)
+        penv = QProcessEnvironment()
+        for k, v in env.items():
+            penv.insert(k, str(v))
+        proc.setProcessEnvironment(penv)
+        proc.setWorkingDirectory(cwd)
+        proc.setProcessChannelMode(QProcess.ProcessChannelMode.MergedChannels)
+        proc.setStandardOutputFile(str(log), QProcess.OpenModeFlag.Append)
+        started = time.time()
+        self._tools = getattr(self, "_tools", set())
+        self._tools.add(proc)
+
+        def finished(code, _status=None):
+            self._tools.discard(proc)
+            took = time.time() - started
+            if took > 6 or code == 0:
+                return                                   # běželo normálně
+            if i + 1 < len(attempts):
+                self.statusBar().showMessage(f"{label}: {name} selhal, zkouším {attempts[i + 1][0]}…", 8000)
+                self._run_attempt(g, attempts, i + 1, label, cwd, log)
+            else:
+                self._tool_failed(label, log, code)
+
+        def error(err):
+            if err == QProcess.ProcessError.FailedToStart:
+                finished(-1)
+
+        proc.finished.connect(finished)
+        proc.errorOccurred.connect(error)
+        proc.start(cmd[0], cmd[1:])
+
+    def _tool_failed(self, label, log: Path, code):
+        try:
+            tail = "\n".join(log.read_text(errors="replace").splitlines()[-40:])
+        except OSError:
+            tail = ""
+        box = QMessageBox(QMessageBox.Icon.Warning, core.APP_NAME,
+                          f"{label} se nepodařilo spustit (kód {code}).\n\nLog: {log}", parent=self)
+        box.setDetailedText(tail)
+        box.exec()
 
     def winecfg(self, g: Game):
         if g:
-            self._proton_tool(g, core.WIN_WINECFG)
+            self._proton_tool(g, core.WIN_WINECFG, label="winecfg", prefer_wine=True)
 
     def winetricks(self, g: Game):
         if not g:
@@ -2014,13 +2095,16 @@ class MainWindow(QMainWindow):
     def run_in_prefix(self, g: Game):
         if not g:
             return
-        f, _ = QFileDialog.getOpenFileName(self, "Spustit v prefixu (patch, trenér, mod…)", str(core.HOME),
+        start = getattr(self, "_last_run_dir", "") or (str(Path(g.exe).parent) if g.exe else str(g.drive_c))
+        f, _ = QFileDialog.getOpenFileName(self, "Spustit v prefixu (patch, trenér, mod…)", start,
                                            "Programy (*.exe *.msi *.bat);;Vše (*)")
-        if f:
-            if f.lower().endswith(".msi"):
-                self._proton_tool(g, core.WIN_MSIEXEC, ["/i", f])
-            else:
-                self._proton_tool(g, f)
+        if not f:
+            return
+        self._last_run_dir = str(Path(f).parent)
+        if f.lower().endswith(".msi"):
+            self._proton_tool(g, core.WIN_MSIEXEC, ["/i", f], label=Path(f).name, cwd=str(Path(f).parent))
+        else:
+            self._proton_tool(g, f, cwd=str(Path(f).parent))
 
     def refresh_info(self, g: Game):
         if not g:
@@ -2053,9 +2137,11 @@ class MainWindow(QMainWindow):
     def show_log(self, g: Game):
         if not g:
             return
-        p = Path(g.prefix) / "herna-last-run.log"
+        logs = [Path(g.prefix) / n for n in ("herna-last-run.log", "herna-tool.log", "herna-install.log")]
+        logs = [l for l in logs if l.exists()]
+        p = max(logs, key=lambda l: l.stat().st_mtime) if logs else Path(g.prefix) / "herna-last-run.log"
         d = QDialog(self)
-        d.setWindowTitle(f"Log – {g.name}")
+        d.setWindowTitle(f"Log – {g.name} ({p.name})")
         d.resize(800, 500)
         l = QVBoxLayout(d)
         t = QPlainTextEdit(p.read_text(errors="replace")[-200000:] if p.exists() else "Zatím žádný log.")

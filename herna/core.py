@@ -17,7 +17,7 @@ from pathlib import Path
 
 APP_NAME = "Herna"
 APP_ID = "herna"
-VERSION = "1.2.4"
+VERSION = "1.2.5"
 
 HOME = Path.home()
 XDG_CONFIG = Path(os.environ.get("XDG_CONFIG_HOME", HOME / ".config"))
