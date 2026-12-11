@@ -12,7 +12,10 @@ Jednoduchý správce Windows her pro Linux přes **Proton / Proton-GE** – Lutr
   - **SteamGridDB** – hezké obaly skoro ke všemu (volitelně, klíč zdarma)
   - Pokud hra na Steamu existuje (Wikidata/IGDB znají Steam ID, nebo sedí přesný název), načte se i hodnocení ProtonDB.
   - Informace jdou kdykoliv změnit tlačítkem „Info o hře…“ a obal lze nastavit vlastní.
-- Podle hodnocení **doporučí verzi Protonu** (dá se změnit). Proton-GE stáhne přímo z GitHubu.
+- Podle hodnocení **doporučí verzi Protonu** (dá se změnit).
+- Spouštění přes **Proton** (přes umu-launcher) nebo klasické **Wine** – volí se u každé hry.
+- Stáhne přímo z GitHubu: **GE-Proton, Proton-CachyOS, Proton-EM, Proton-Sarek, Wine-GE, Wine (Kron4ek)** – vždy pro architekturu počítače.
+- Najde i Protony ze Steamu a Wine z Lutrisu, Heroicu, Bottles a systémové Wine (WineHQ staging v /opt).
 - Vytvoří prefix, připojí ISO bez hesla (udisks) jako **mechaniku D:**, umí **výměnu disků** u vícediskových her.
 - Po instalaci **sám najde spouštěcí soubor** v instalační složce hry – podle zástupců (.lnk), které vytvořil instalátor, GOG metadat (`goggame-*.info`) a hodnocení .exe (odinstalátory, redisty a launchery bokem). Převezme i parametry ze zástupce. V Nastavení hry je tlačítko „Najít automaticky“.
 - Vytáhne ikonu z .exe a vytvoří **ikonu v nabídce Start** (volitelně i na ploše).

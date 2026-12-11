@@ -278,65 +278,143 @@ def run_bg(fn, *args, on_done=None, on_fail=None, on_progress=None, **kw) -> Wor
 # --------------------------------------------------------------------------- #
 # Stahování Protonu
 # --------------------------------------------------------------------------- #
+def rkey(kind: str, path: str) -> str:
+    return f"{kind}|{path}"
+
+
+def parse_rkey(key: str) -> tuple[str, str]:
+    kind, _, path = (key or "").partition("|")
+    return (kind or "proton"), path
+
+
+def fill_runner_combo(combo: QComboBox, cfg: Config, select: str = ""):
+    """Naplní combo všemi spouštěči (Protony, pak Wine). Data = 'kind|cesta'."""
+    combo.clear()
+    for p in core.find_runners(cfg):
+        combo.addItem(p.label, rkey(p.kind, p.path))
+    if select and combo.findData(select) < 0:
+        kind, path = parse_rkey(select)
+        if path:
+            combo.addItem(f"{'Proton' if kind == 'proton' else 'Wine'}: {Path(path).name} (nenalezen!)", select)
+    if select:
+        combo.setCurrentIndex(max(0, combo.findData(select)))
+
+
 class ProtonDownloadDialog(QDialog):
-    def __init__(self, cfg: Config, parent=None):
+    """Stažení Protonu nebo Wine z GitHubu (GE, CachyOS, EM, Sarek, Wine-GE, Kron4ek)."""
+
+    def __init__(self, cfg: Config, parent=None, kind: str | None = None, source_key: str = ""):
         super().__init__(parent)
         self.cfg = cfg
         self.result_path = ""
-        self.setWindowTitle("Stáhnout Proton-GE")
-        self.resize(480, 380)
+        self.result_kind = ""
+        self.worker = None
+        self.setWindowTitle("Stáhnout Proton / Wine")
+        self.resize(640, 520)
         lay = QVBoxLayout(self)
-        lay.addWidget(QLabel("Vyber verzi GE-Proton z GitHubu (GloriousEggroll):"))
+        row = QHBoxLayout()
+        row.addWidget(QLabel("Zdroj:"))
+        self.src = QComboBox()
+        for sdef in core.RUNNER_SOURCES:
+            if kind and sdef["kind"] != kind:
+                continue
+            self.src.addItem(f"{'🎮' if sdef['kind'] == 'proton' else '🍷'}  {sdef['label']}", sdef["key"])
+        row.addWidget(self.src, 1)
+        lay.addLayout(row)
+        self.desc = QLabel()
+        self.desc.setObjectName("muted")
+        self.desc.setWordWrap(True)
+        lay.addWidget(self.desc)
+        lay.addWidget(QLabel("Verze:"))
         self.list = QListWidget()
         self.list.setObjectName("plain")
+        self.list.currentItemChanged.connect(self._fill_assets)
         lay.addWidget(self.list, 1)
-        self.status = QLabel("Načítám seznam verzí…")
+        arow = QHBoxLayout()
+        arow.addWidget(QLabel("Soubor:"))
+        self.asset = QComboBox()
+        arow.addWidget(self.asset, 1)
+        lay.addLayout(arow)
+        self.status = QLabel()
         self.status.setObjectName("muted")
+        self.status.setWordWrap(True)
         lay.addWidget(self.status)
         self.bar = QProgressBar()
         self.bar.hide()
         lay.addWidget(self.bar)
         bb = QHBoxLayout()
         bb.addStretch()
+        cancel = QPushButton("Zavřít")
+        cancel.clicked.connect(self.reject)
         self.btn_dl = QPushButton("Stáhnout a nainstalovat")
         self.btn_dl.setObjectName("primary")
         self.btn_dl.setEnabled(False)
         self.btn_dl.clicked.connect(self.download)
-        cancel = QPushButton("Zavřít")
-        cancel.clicked.connect(self.reject)
         bb.addWidget(cancel)
         bb.addWidget(self.btn_dl)
         lay.addLayout(bb)
-        installed = {p.name for p in core.find_protons(cfg)}
-        self.installed = installed
-        run_bg(core.fetch_ge_releases, on_done=self._fill,
-               on_fail=lambda e: self.status.setText(f"Chyba: {e}"))
-        self.worker = None
+        self.src.currentIndexChanged.connect(self.load)
+        if source_key and self.src.findData(source_key) >= 0:
+            self.src.setCurrentIndex(self.src.findData(source_key))
+        self._req = 0
+        self.load()
 
-    def _fill(self, rels):
+    def source(self) -> dict:
+        key = self.src.currentData()
+        return next(sd for sd in core.RUNNER_SOURCES if sd["key"] == key)
+
+    def load(self):
+        sdef = self.source()
+        self.desc.setText(f"{sdef['desc']}\ngithub.com/{sdef['repo']}")
+        self.list.clear()
+        self.asset.clear()
+        self.btn_dl.setEnabled(False)
+        self.status.setText("Načítám seznam verzí…")
+        self.installed = {Path(p.path).name for p in core.find_runners(self.cfg, True)}
+        self._req += 1
+        req = self._req
+        run_bg(core.fetch_runner_releases, sdef,
+               on_done=lambda rels, req=req: self._fill(rels, req),
+               on_fail=lambda e: self.status.setText(f"Nelze načíst verze: {e}"))
+
+    def _fill(self, rels, req):
+        if req != self._req:
+            return
         for r in rels:
-            mark = "  ✔ nainstalováno" if r["tag"] in self.installed else ""
-            it = QListWidgetItem(f'{r["tag"]}   ({r["date"]}, {r["size"] / 1e6:.0f} MB){mark}')
+            done = any(Path(a["name"]).name.split(".tar")[0] in self.installed or r["tag"] in self.installed
+                       for a in r["assets"])
+            pre = "  (testovací)" if r["prerelease"] else ""
+            it = QListWidgetItem(f'{r["tag"]}   ({r["date"]}){pre}' + ("   ✔ nainstalováno" if done else ""))
             it.setData(Qt.ItemDataRole.UserRole, r)
             self.list.addItem(it)
+        target = core.download_dir_for(self.source()["kind"], self.cfg)
         if rels:
             self.list.setCurrentRow(0)
             self.btn_dl.setEnabled(True)
-        self.status.setText(f"Cíl: {self.cfg['proton_download_dir']}   •   architektura: {core.host_arch()}")
+            self.status.setText(f"Cíl: {target}   •   architektura: {core.host_arch()}")
+        else:
+            self.status.setText(f"Žádná verze pro architekturu {core.host_arch()}.")
+
+    def _fill_assets(self, cur, _prev=None):
+        self.asset.clear()
+        r = cur.data(Qt.ItemDataRole.UserRole) if cur else None
+        for a in (r or {}).get("assets", []):
+            self.asset.addItem(f'{a["name"]}   ({a["size"] / 1e6:.0f} MB)', a)
 
     def download(self):
-        it = self.list.currentItem()
-        if not it:
+        a = self.asset.currentData()
+        if not a:
             return
-        r = it.data(Qt.ItemDataRole.UserRole)
+        kind = self.source()["kind"]
         self.btn_dl.setEnabled(False)
         self.list.setEnabled(False)
+        self.src.setEnabled(False)
         self.bar.show()
-        self.status.setText(f"Stahuji {r['tag']}…")
-        w = Worker(core.download_proton, r["url"], Path(self.cfg["proton_download_dir"]))
+        self.status.setText(f"Stahuji {a['name']}…")
+        w = Worker(core.download_proton, a["url"], core.download_dir_for(kind, self.cfg))
         w.kw = {"progress": lambda d, t: w.progress.emit(d, t), "cancelled": lambda: w._cancel}
         w.progress.connect(self._prog)
-        w.done.connect(self._ok)
+        w.done.connect(lambda path, kind=kind: self._ok(path, kind))
         w.failed.connect(self._err)
         _workers.add(w)
         self.worker = w
@@ -349,14 +427,15 @@ class ProtonDownloadDialog(QDialog):
             if d >= t:
                 self.status.setText("Rozbaluji…")
 
-    def _ok(self, path):
-        self.result_path = str(path)
+    def _ok(self, path, kind):
+        self.result_path, self.result_kind = str(path), kind
         self.accept()
 
     def _err(self, e):
         self.status.setText(f"Chyba: {e}")
         self.btn_dl.setEnabled(True)
         self.list.setEnabled(True)
+        self.src.setEnabled(True)
         self.bar.hide()
 
     def reject(self):
@@ -798,11 +877,11 @@ class AddGameWizard(QDialog):
         form = QFormLayout()
         prow = QHBoxLayout()
         self.proton_combo = QComboBox()
-        bdl = QPushButton("Stáhnout Proton-GE…")
+        bdl = QPushButton("Stáhnout Proton / Wine…")
         bdl.clicked.connect(self.download_proton)
         prow.addWidget(self.proton_combo, 1)
         prow.addWidget(bdl)
-        form.addRow("Verze Protonu:", prow)
+        form.addRow("Spouštěč:", prow)
         xrow = QHBoxLayout()
         self.prefix_edit = QLineEdit()
         bx = QPushButton("…")
@@ -828,22 +907,18 @@ class AddGameWizard(QDialog):
         lay.addStretch()
         self.stack.addWidget(w)
 
-    def fill_protons(self, select_path: str = ""):
+    def fill_protons(self, select_path: str = "", select_kind: str = "proton"):
         protons = core.find_protons(self.cfg)
-        self.proton_combo.clear()
-        for p in protons:
-            self.proton_combo.addItem(f"{p.name}   [{p.source}]", p.path)
         rec, text = core.recommend_proton(self.meta.details.get("protondb") or {}, protons, self.cfg)
-        self.rec_label.setText(("🎮 " if rec else "⚠️ ") + text)
-        target = select_path or (rec.path if rec else "")
-        idx = self.proton_combo.findData(target)
-        if idx >= 0:
-            self.proton_combo.setCurrentIndex(idx)
+        self.rec_label.setText(("🎮 " if rec else "⚠️ ") + text +
+                               "\nStarší hry, které pod Protonem nejdou, můžeš zkusit přes Wine (Wine-GE, Kron4ek, WineHQ).")
+        target = rkey(select_kind, select_path) if select_path else (rkey("proton", rec.path) if rec else "")
+        fill_runner_combo(self.proton_combo, self.cfg, target)
 
     def download_proton(self):
         d = ProtonDownloadDialog(self.cfg, self)
         if d.exec():
-            self.fill_protons(d.result_path)
+            self.fill_protons(d.result_path, d.result_kind)
 
     def pick_prefix(self):
         d = QFileDialog.getExistingDirectory(self, "Kam uložit prefix", self.cfg["prefix_dir"])
@@ -892,13 +967,13 @@ class AddGameWizard(QDialog):
     def start_install(self):
         g = self.game
         g.name = self.name_edit.text().strip() or "Hra"
-        g.proton = self.proton_combo.currentData() or ""
+        g.runner, g.proton = parse_rkey(self.proton_combo.currentData() or "")
         g.prefix = self.prefix_edit.text().strip()
         d = {} if self.no_match.isChecked() else self.meta.details
         metadata.apply_details(g, d)
         self.btn_next.setEnabled(False)
         self.btn_back.setEnabled(False)
-        self.logln(f"Hra: {g.name}\nProton: {g.proton}\nPrefix: {g.prefix}\n")
+        self.logln(f"Hra: {g.name}\n{'Wine' if g.runner == 'wine' else 'Proton'}: {g.proton}\nPrefix: {g.prefix}\n")
         try:
             core.prepare_prefix(Path(g.prefix))
         except Exception as e:
@@ -982,7 +1057,7 @@ class AddGameWizard(QDialog):
             self.installer = f
             self.logln(f"Instalátor (vybrán ručně): {f}")
         first = not (Path(g.prefix) / "dosdevices").exists()
-        if core.umu_available() and self.cfg.get("use_umu", True) and \
+        if g.runner == "proton" and core.umu_available() and self.cfg.get("use_umu", True) and \
                 not (core.HOME / ".local/share/umu/steamrt3").exists():
             self.logln("umu poprvé stahuje Steam Linux Runtime (stovky MB) – první spuštění potrvá déle.")
         self.inst_status.setText(f"Probíhá instalace: {Path(self.installer).name}"
@@ -1236,7 +1311,7 @@ class AddGameWizard(QDialog):
             self.goto(2)
         elif i == 2:
             if not self.proton_combo.currentData():
-                QMessageBox.warning(self, "Herna", "Nejdřív stáhni nebo vyber Proton.")
+                QMessageBox.warning(self, "Herna", "Nejdřív stáhni nebo vyber Proton / Wine.")
                 return
             pfx = Path(self.prefix_edit.text().strip())
             if pfx.exists() and any(pfx.iterdir()):
@@ -1244,7 +1319,8 @@ class AddGameWizard(QDialog):
                                         "Použít ji jako prefix (např. pro existující prefix)?") \
                         != QMessageBox.StandardButton.Yes:
                     return
-            if self.cfg.get("use_umu", True) and not core.umu_available():
+            if parse_rkey(self.proton_combo.currentData())[0] == "proton" and \
+                    self.cfg.get("use_umu", True) and not core.umu_available():
                 ensure_umu(self, self.cfg)
             self.goto(3)
             self.start_install()
@@ -1311,16 +1387,12 @@ class GameSettingsDialog(QDialog):
         form.addRow("Parametry:", self.args)
         pr = QHBoxLayout()
         self.proton = QComboBox()
-        for p in core.find_protons(cfg):
-            self.proton.addItem(f"{p.name}   [{p.source}]", p.path)
-        if self.proton.findData(g.proton) < 0 and g.proton:
-            self.proton.addItem(f"{Path(g.proton).name} (nenalezen!)", g.proton)
-        self.proton.setCurrentIndex(max(0, self.proton.findData(g.proton)))
-        bd = QPushButton("Stáhnout GE…")
+        fill_runner_combo(self.proton, cfg, rkey(g.runner, g.proton))
+        bd = QPushButton("Stáhnout…")
         bd.clicked.connect(self.dl)
         pr.addWidget(self.proton, 1)
         pr.addWidget(bd)
-        form.addRow("Proton:", pr)
+        form.addRow("Spouštěč:", pr)
         cr = QHBoxLayout()
         self.cover_path = g.cover
         self.cover_lbl = QLabel(Path(g.cover).name if g.cover else "výchozí")
@@ -1339,7 +1411,7 @@ class GameSettingsDialog(QDialog):
         lay.addLayout(form)
 
         opts = QGridLayout()
-        self.c_dxvk = QCheckBox("DXVK / VKD3D (vypnout = WineD3D)")
+        self.c_dxvk = QCheckBox("DXVK / VKD3D (jen Proton; vypnout = WineD3D)")
         self.c_esync = QCheckBox("Esync")
         self.c_fsync = QCheckBox("Fsync")
         self.c_nvapi = QCheckBox("NVAPI (DLSS, NVIDIA)")
@@ -1403,8 +1475,7 @@ class GameSettingsDialog(QDialog):
     def dl(self):
         d = ProtonDownloadDialog(self.cfg, self)
         if d.exec():
-            self.proton.addItem(Path(d.result_path).name, d.result_path)
-            self.proton.setCurrentIndex(self.proton.count() - 1)
+            fill_runner_combo(self.proton, self.cfg, rkey(d.result_kind, d.result_path))
 
     def save(self):
         g = self.g
@@ -1414,7 +1485,8 @@ class GameSettingsDialog(QDialog):
             g.workdir = str(Path(g.exe).parent)
         g.args = self.args.text()
         g.cover = self.cover_path
-        g.proton = self.proton.currentData() or g.proton
+        if self.proton.currentData():
+            g.runner, g.proton = parse_rkey(self.proton.currentData())
         try:
             g.steam_appid = int(self.appid.text() or 0)
         except ValueError:
@@ -1492,12 +1564,12 @@ class SettingsDialog(QDialog):
 
         pw = QWidget()
         pl = QVBoxLayout(pw)
-        pl.addWidget(QLabel("Nalezené verze Protonu:"))
+        pl.addWidget(QLabel("Nalezené verze Protonu a Wine:"))
         self.plist = QListWidget()
         self.plist.setObjectName("plain")
         pl.addWidget(self.plist, 1)
         row = QHBoxLayout()
-        b1 = QPushButton("Stáhnout Proton-GE…")
+        b1 = QPushButton("Stáhnout Proton / Wine…")
         b1.clicked.connect(self.download)
         b2 = QPushButton("Nastavit jako výchozí")
         b2.clicked.connect(self.set_default)
@@ -1512,7 +1584,7 @@ class SettingsDialog(QDialog):
         row.addWidget(b3)
         pl.addLayout(row)
         self.default_proton = cfg.get("default_proton", "")
-        tabs.addTab(pw, "Proton")
+        tabs.addTab(pw, "Proton a Wine")
 
         dbw = QWidget()
         dl = QVBoxLayout(dbw)
@@ -1577,10 +1649,10 @@ class SettingsDialog(QDialog):
 
     def refresh(self):
         self.plist.clear()
-        for p in core.find_protons(self.cfg, include_incompatible=True):
+        for p in core.find_runners(self.cfg, include_incompatible=True):
             star = "★ " if p.path == self.default_proton else ""
             warn = "" if p.compatible else f"   ⚠ pro {p.arch.upper()} – na tomto PC nejde spustit, smaž ho"
-            it = QListWidgetItem(f"{star}{p.name}   [{p.source}]{warn}   {p.path}")
+            it = QListWidgetItem(f"{star}{p.label}{warn}   {p.path}")
             if not p.compatible:
                 it.setForeground(QColor("#e05555"))
             it.setData(Qt.ItemDataRole.UserRole, p)
@@ -1598,13 +1670,17 @@ class SettingsDialog(QDialog):
             if not p.compatible:
                 QMessageBox.warning(self, "Herna", f"{p.name} je pro {p.arch} – na tomto počítači nepoběží.")
                 return
+            if p.kind != "proton":
+                QMessageBox.information(self, "Herna", "Výchozí může být jen Proton – Wine se volí u konkrétní hry.")
+                return
             self.default_proton = p.path
             self.refresh()
 
     def add_dir(self):
-        d = QFileDialog.getExistingDirectory(self, "Složka s verzemi Protonu")
+        d = QFileDialog.getExistingDirectory(self, "Složka s verzemi Protonu / Wine")
         if d:
             self.cfg.setdefault("extra_proton_dirs", []).append(d)
+            self.cfg.setdefault("extra_wine_dirs", []).append(d)
             self.refresh()
 
     def delete(self):
@@ -1614,6 +1690,9 @@ class SettingsDialog(QDialog):
         p = it.data(Qt.ItemDataRole.UserRole)
         if p.source == "Steam (oficiální)":
             QMessageBox.information(self, "Herna", "Oficiální Proton odinstaluj ve Steamu.")
+            return
+        if p.source == "systém":
+            QMessageBox.information(self, "Herna", "Systémové Wine odinstaluj správcem balíčků (dnf).")
             return
         if ask(self, "Herna", f"Smazat {p.name}?\n{p.path}") == QMessageBox.StandardButton.Yes:
             shutil.rmtree(p.path, ignore_errors=True)
@@ -1727,10 +1806,10 @@ class DetailPanel(QWidget):
         self.title.setText(g.name)
         last = time.strftime("%d.%m.%Y %H:%M", time.localtime(g.last_played)) if g.last_played else "nikdy"
         proton = Path(g.proton).name if g.proton else "?"
-        warn = "" if g.proton and Path(g.proton, "proton").exists() else " ⚠️ nenalezen"
+        warn = "" if core.runner_ok(g) else " ⚠️ nenalezen"
         self.meta.setText(
             (f"{tier_badge(g.protondb_tier)}<br><br>" if g.protondb_tier else "") +
-            f"<b>Proton:</b> {proton}{warn}<br>"
+            f"<b>{'Wine' if g.runner == 'wine' else 'Proton'}:</b> {proton}{warn}<br>"
             f"<b>Odehráno:</b> {core.human_time(g.playtime)}<br>"
             f"<b>Naposledy:</b> {last}<br>"
             + (f"<b>Žánr:</b> {', '.join(g.genres)}<br>" if g.genres else "")
@@ -1852,7 +1931,8 @@ class MainWindow(QMainWindow):
 
     def _status_text(self):
         umu = "umu-launcher" if (core.umu_available() and self.cfg.get("use_umu")) else "proton skript"
-        return f"{len(self.lib.games)} her  •  {len(core.find_protons(self.cfg))} verzí Protonu  •  spouštění: {umu}"
+        return (f"{len(self.lib.games)} her  •  {len(core.find_protons(self.cfg))} Protonů, "
+                f"{len(core.find_wines(self.cfg))} Wine  •  Proton přes: {umu}")
 
     def changeEvent(self, e):
         if e.type() == e.Type.ActivationChange and self.isActiveWindow():
@@ -1972,8 +2052,8 @@ class MainWindow(QMainWindow):
         if not g.exe or not Path(g.exe).exists():
             QMessageBox.warning(self, core.APP_NAME, f"Spouštěcí soubor neexistuje:\n{g.exe}\n\nOprav ho v Nastavení hry.")
             return
-        if not Path(g.proton, "proton").exists():
-            QMessageBox.warning(self, core.APP_NAME, "Zvolený Proton nebyl nalezen. Vyber jiný v Nastavení hry.")
+        if not core.runner_ok(g):
+            QMessageBox.warning(self, core.APP_NAME, "Zvolený Proton / Wine nebyl nalezen. Vyber jiný v Nastavení hry.")
             return
         cmd = core.launcher_command() + ["--run", g.id]
         subprocess.Popen(cmd, start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -2001,6 +2081,8 @@ class MainWindow(QMainWindow):
 
     def _attempts(self, g: Game, exe: str, args: list, prefer_wine: bool) -> list:
         """Seznam pokusů (popis, příkaz, prostředí) v pořadí, v jakém se zkusí."""
+        if g.runner == "wine":
+            return [("Wine", core.build_command(g, self.cfg, exe, args, wrappers=False), core.build_env(g, self.cfg))]
         proton = ("umu" if core.umu_available() and self.cfg.get("use_umu", True) else "Proton",
                   core.build_command(g, self.cfg, exe, args, verb="run", wrappers=False),
                   core.build_env(g, self.cfg))
@@ -2014,8 +2096,8 @@ class MainWindow(QMainWindow):
                      prefer_wine: bool = False):
         if not g:
             return
-        if not g.proton or not Path(g.proton, "proton").exists():
-            QMessageBox.warning(self, core.APP_NAME, "Hra nemá platný Proton – vyber ho v Nastavení hry.")
+        if not core.runner_ok(g):
+            QMessageBox.warning(self, core.APP_NAME, "Hra nemá platný Proton / Wine – vyber ho v Nastavení hry.")
             return
         if not (Path(g.prefix) / "pfx" / "drive_c").is_dir():
             QMessageBox.warning(self, core.APP_NAME, "Prefix ještě neexistuje (hra nebyla nainstalována).")

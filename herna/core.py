@@ -17,7 +17,7 @@ from pathlib import Path
 
 APP_NAME = "Herna"
 APP_ID = "herna"
-VERSION = "1.2.5"
+VERSION = "1.3.0"
 
 HOME = Path.home()
 XDG_CONFIG = Path(os.environ.get("XDG_CONFIG_HOME", HOME / ".config"))
@@ -80,6 +80,7 @@ def clean_title(raw: str) -> str:
 DEFAULT_CONFIG = {
     "prefix_dir": str(HOME / "Games" / "Herna"),
     "proton_download_dir": str(DATA_DIR / "proton"),
+    "wine_download_dir": str(DATA_DIR / "wine"),
     "extra_proton_dirs": [],
     "default_proton": "",            # prázdné = nejnovější GE
     "use_umu": True,                 # pokud je umu-run k dispozici
@@ -117,7 +118,8 @@ class Game:
     id: str
     name: str
     prefix: str
-    proton: str = ""                 # cesta k adresáři Protonu
+    proton: str = ""                 # cesta ke spouštěči (adresář Protonu nebo Wine)
+    runner: str = "proton"           # "proton" nebo "wine"
     exe: str = ""                    # absolutní linuxová cesta k exe
     workdir: str = ""
     args: str = ""
@@ -212,8 +214,13 @@ GE_RELEASES = "https://api.github.com/repos/GloriousEggroll/proton-ge-custom/rel
 class ProtonBuild:
     name: str
     path: str
-    source: str  # "Herna", "Steam", "Steam (oficiální)", "vlastní"
+    source: str  # "Herna", "Steam", "Steam (oficiální)", "vlastní", "Lutris", "systém"…
     arch: str = ""
+    kind: str = "proton"          # "proton" nebo "wine"
+
+    @property
+    def label(self) -> str:
+        return f"{'Proton' if self.kind == 'proton' else 'Wine'}: {self.name}   [{self.source}]"
 
     @property
     def compatible(self) -> bool:
@@ -260,6 +267,61 @@ def _find_all_protons(cfg: Config) -> list[ProtonBuild]:
             except OSError:
                 pass
     return sorted(found.values(), key=lambda p: _version_key(p.name), reverse=True)
+
+
+def wine_search_dirs(cfg: Config) -> list[tuple[Path, str]]:
+    return [(Path(cfg.get("wine_download_dir", DATA_DIR / "wine")), "Herna"),
+            (XDG_DATA / "lutris/runners/wine", "Lutris"),
+            (HOME / ".var/app/net.lutris.Lutris/data/lutris/runners/wine", "Lutris (Flatpak)"),
+            (XDG_CONFIG / "heroic/tools/wine", "Heroic"),
+            (HOME / ".var/app/com.heroicgameslauncher.hgl/config/heroic/tools/wine", "Heroic (Flatpak)"),
+            (HOME / ".local/share/bottles/runners", "Bottles")] + \
+        [(Path(d), "vlastní") for d in cfg.get("extra_wine_dirs", [])]
+
+
+def _wine_version(wine: str) -> str:
+    try:
+        out = subprocess.run([wine, "--version"], capture_output=True, text=True, timeout=10).stdout.strip()
+        return out or "wine"
+    except Exception:
+        return "wine"
+
+
+def find_wines(cfg: Config, include_incompatible: bool = False) -> list[ProtonBuild]:
+    found: dict[str, ProtonBuild] = {}
+    for d, src in wine_search_dirs(cfg):
+        if not d.is_dir():
+            continue
+        for sub in d.iterdir():
+            wine = sub / "bin" / "wine"
+            try:
+                if wine.is_file() and not (sub / "proton").exists():
+                    real = str(sub.resolve())
+                    if real not in found:
+                        arch = binary_arch(sub / "bin" / "wineserver") or binary_arch(wine)
+                        found[real] = ProtonBuild(sub.name, str(sub), src, arch, "wine")
+            except OSError:
+                pass
+    # systémové Wine (distribuce, WineHQ /opt/wine-*)
+    for root in [Path("/opt") / n for n in ("wine-staging", "wine-devel", "wine-stable")] + [Path("/usr")]:
+        wine = root / "bin" / "wine"
+        if wine.is_file() and str(root.resolve()) not in found:
+            label = "WineHQ " + root.name.replace("wine-", "") if root.name.startswith("wine-") else "systémové"
+            found[str(root.resolve())] = ProtonBuild(f"{_wine_version(str(wine))} ({label})", str(root),
+                                                     "systém", "", "wine")
+    out = sorted(found.values(), key=lambda p: (p.source == "systém", _version_key(p.name)), reverse=True)
+    out.sort(key=lambda p: p.source == "systém")
+    return out if include_incompatible else [p for p in out if p.compatible]
+
+
+def find_runners(cfg: Config, include_incompatible: bool = False) -> list[ProtonBuild]:
+    return find_protons(cfg, include_incompatible) + find_wines(cfg, include_incompatible)
+
+
+def runner_ok(g) -> bool:
+    if g.runner == "wine":
+        return Path(wine_binary(g)).is_file()
+    return bool(g.proton) and (Path(g.proton) / "proton").exists()
 
 
 def latest_ge(protons: list[ProtonBuild]) -> ProtonBuild | None:
@@ -314,6 +376,80 @@ def proton_arch(path: str) -> str:
     return ""
 
 
+RUNNER_SOURCES = [
+    {"key": "ge", "label": "GE-Proton", "repo": "GloriousEggroll/proton-ge-custom", "kind": "proton",
+     "desc": "Nejrozšířenější komunitní Proton – opravy pro jednotlivé hry, kodeky videí. Doporučeno."},
+    {"key": "cachyos", "label": "Proton-CachyOS", "repo": "CachyOS/proton-cachyos", "kind": "proton",
+     "release_filter": "slr",
+     "desc": "Postavený na Proton Experimental s extra opravami (HDR, FSR4, starší GPU). "
+             "Varianta SLR = pro umu/Steam Runtime."},
+    {"key": "em", "label": "Proton-EM", "repo": "Etaash-mathamsetty/Proton", "kind": "proton",
+     "desc": "Odnož s vylepšeným Wayland ovladačem, NTSync a FSR4."},
+    {"key": "sarek", "label": "Proton-Sarek", "repo": "pythonlover02/Proton-Sarek", "kind": "proton",
+     "desc": "Pro starší grafiky bez Vulkan 1.3 (DXVK-Sarek)."},
+    {"key": "winege", "label": "Wine-GE", "repo": "GloriousEggroll/wine-ge-custom", "kind": "wine",
+     "desc": "Klasické Wine s opravami GE (pro Lutris). Vývoj ukončen – poslední verze 8-26."},
+    {"key": "kron4ek", "label": "Wine (Kron4ek)", "repo": "Kron4ek/Wine-Builds", "kind": "wine",
+     "desc": "Aktuální Wine – vanilla, staging, staging-tkg. Hodí se pro starší hry, kde Proton nejde."},
+]
+ARCHIVE_EXT = (".tar.gz", ".tar.xz", ".tar.zst", ".tgz", ".txz")
+
+
+def _asset_score(name: str, kind: str, arch: str) -> int | None:
+    """Vyšší = lepší. None = nehodí se (jiná architektura, není archiv)."""
+    low = name.lower()
+    if not low.endswith(ARCHIVE_EXT) or any(x in low for x in ("sha", "sum", "debug", "source", "-src")):
+        return None
+    a = asset_arch(low)
+    if re.search(r"[-_]x86\.(tar|t)", low) or "i386" in low or "i686" in low:
+        a = "i386"
+    if a and a != arch:
+        return None
+    score = 10 if a == arch else 5
+    if re.search(r"x86_64_v[234]", low):
+        score -= 4                                    # vyžaduje novější CPU – konzervativně ne
+    if kind == "proton" and "slr" in low:
+        score += 3
+    if kind == "wine":
+        score += 2 if "staging" in low else 0
+        score -= 1 if "wow64" in low else 0
+    return score
+
+
+def fetch_runner_releases(source: dict, limit: int = 15) -> list[dict]:
+    """Releasy zdroje s archivy pro tuto architekturu: [{tag, date, assets:[{name,url,size,score}]}]"""
+    arch = host_arch()
+    data = http_json(f"https://api.github.com/repos/{source['repo']}/releases?per_page=30")
+    out = []
+    for rel in data:
+        if rel.get("draft"):
+            continue
+        filt = source.get("release_filter")
+        assets = []
+        for a in rel.get("assets", []):
+            sc = _asset_score(a["name"], source["kind"], arch)
+            if sc is not None:
+                assets.append({"name": a["name"], "url": a["browser_download_url"],
+                               "size": a.get("size", 0), "score": sc})
+        if filt:
+            tagged = filt in rel.get("tag_name", "").lower()
+            in_assets = any(filt in a["name"].lower() for a in assets)
+            if not (tagged or in_assets):
+                continue
+        if assets:
+            assets.sort(key=lambda a: a["score"], reverse=True)
+            out.append({"tag": rel["tag_name"], "date": (rel.get("published_at") or "")[:10],
+                        "prerelease": rel.get("prerelease", False), "assets": assets})
+        if len(out) >= limit:
+            break
+    return out
+
+
+def download_dir_for(kind: str, cfg) -> Path:
+    return Path(cfg["proton_download_dir"] if kind == "proton" else cfg.get("wine_download_dir",
+                                                                             DATA_DIR / "wine"))
+
+
 def fetch_ge_releases() -> list[dict]:
     out = []
     for rel in http_json(GE_RELEASES):
@@ -341,6 +477,13 @@ def download_proton(url: str, dest_dir: Path, progress=None, cancelled=lambda: F
             done += len(chunk)
             if progress:
                 progress(done, total)
+    if tmp.name.endswith((".tar.zst.part", ".zst.part")):
+        import zstandard  # noqa – volitelné
+        raw = tmp.with_suffix("")
+        with open(tmp, "rb") as fi, open(raw, "wb") as fo:
+            zstandard.ZstdDecompressor().copy_stream(fi, fo)
+        tmp.unlink(missing_ok=True)
+        tmp = raw
     with tarfile.open(tmp) as tar:
         top = tar.getnames()[0].split("/")[0]
         if top and (dest_dir / top).exists():       # stará / jiná architektura stejného jména
@@ -683,6 +826,8 @@ def prepare_prefix(prefix: Path):
 
 
 def build_env(g: Game, cfg: Config) -> dict:
+    if g.runner == "wine":
+        return build_wine_env(g)
     env = os.environ.copy()
     prefix = Path(g.prefix)
     env.update({
@@ -708,6 +853,27 @@ def build_env(g: Game, cfg: Config) -> dict:
     return env
 
 
+def build_wine_env(g: Game) -> dict:
+    env = os.environ.copy()
+    for k in ("STEAM_COMPAT_DATA_PATH", "PROTONPATH", "GAMEID", "STORE", "SteamAppId", "SteamGameId"):
+        env.pop(k, None)
+    env["WINEPREFIX"] = str(Path(g.prefix))
+    env.setdefault("WINEDEBUG", "-all")
+    env["WINEDLLOVERRIDES"] = env.get("WINEDLLOVERRIDES", "winemenubuilder.exe=d")
+    if g.esync:
+        env["WINEESYNC"] = "1"
+    if g.fsync:
+        env["WINEFSYNC"] = "1"
+    if g.nvapi:
+        env["DXVK_ENABLE_NVAPI"] = "1"
+    root = Path(g.proton)
+    if (root / "lib").is_dir() and root != Path("/usr"):          # knihovny přibaleného Wine
+        libs = [str(p) for p in (root / "lib64", root / "lib") if p.is_dir()]
+        env["LD_LIBRARY_PATH"] = ":".join(libs + [env.get("LD_LIBRARY_PATH", "")]).strip(":")
+    env.update({k: str(v) for k, v in (g.env or {}).items()})
+    return env
+
+
 def _steam_root() -> Path | None:
     for p in (HOME / ".local/share/Steam", HOME / ".steam/root", HOME / ".steam/steam"):
         if p.is_dir():
@@ -719,7 +885,9 @@ def build_command(g: Game, cfg: Config, exe: str, args: list[str] | None = None,
                   verb: str = "waitforexitandrun", wrappers: bool = True) -> list[str]:
     args = args or []
     umu = umu_available() if cfg.get("use_umu", True) else None
-    if umu:
+    if g.runner == "wine":
+        cmd = [wine_binary(g), exe, *args]
+    elif umu:
         cmd = [umu, exe, *args]
     else:
         cmd = [str(Path(g.proton) / "proton"), verb, exe, *args]
@@ -732,7 +900,7 @@ def build_command(g: Game, cfg: Config, exe: str, args: list[str] | None = None,
 
 
 def wineserver_binary(g: Game) -> str:
-    for rel in ("files/bin/wineserver", "dist/bin/wineserver"):
+    for rel in ("files/bin/wineserver", "dist/bin/wineserver", "bin/wineserver"):
         p = Path(g.proton) / rel
         if p.exists():
             return str(p)
@@ -741,7 +909,7 @@ def wineserver_binary(g: Game) -> str:
 
 def wineserver_env(g: Game) -> dict:
     env = os.environ.copy()
-    env["WINEPREFIX"] = str(Path(g.prefix) / "pfx")
+    env["WINEPREFIX"] = str(Path(g.prefix) / "pfx") if g.runner != "wine" else str(Path(g.prefix))
     return env
 
 
@@ -759,7 +927,10 @@ def kill_prefix(g: Game) -> bool:
 
 
 def wine_binary(g: Game) -> str:
-    for rel in ("files/bin/wine", "dist/bin/wine"):
+    if g.runner == "wine" and Path(g.proton).is_file():
+        return g.proton
+    rels = ("bin/wine",) if g.runner == "wine" else ("files/bin/wine", "dist/bin/wine")
+    for rel in rels:
         p = Path(g.proton) / rel
         if p.exists():
             return str(p)
