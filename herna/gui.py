@@ -1313,6 +1313,11 @@ class AddGameWizard(QDialog):
             if not self.proton_combo.currentData():
                 QMessageBox.warning(self, "Herna", "Nejdřív stáhni nebo vyber Proton / Wine.")
                 return
+            kind, path = parse_rkey(self.proton_combo.currentData())
+            probe = Game(id="x", name="x", prefix="", runner=kind, proton=path)
+            if core.wine_problem(probe):
+                QMessageBox.warning(self, "Herna", core.wine_problem(probe))
+                return
             pfx = Path(self.prefix_edit.text().strip())
             if pfx.exists() and any(pfx.iterdir()):
                 if ask(self, "Herna", f"Složka {pfx} už existuje a není prázdná.\n"
@@ -1486,7 +1491,13 @@ class GameSettingsDialog(QDialog):
         g.args = self.args.text()
         g.cover = self.cover_path
         if self.proton.currentData():
-            g.runner, g.proton = parse_rkey(self.proton.currentData())
+            new_runner, new_path = parse_rkey(self.proton.currentData())
+            if new_runner == "wine" and g.runner != "wine" and core.proton_made_prefix(g):
+                QMessageBox.information(self, "Herna",
+                                        "Prefix této hry vytvořil Proton. Obyčejné Wine s ním nemusí fungovat "
+                                        "(hlavně starší verze jako Wine-GE 8).\nPokud hra, winecfg nebo winetricks "
+                                        "nepůjdou, nainstaluj hru znovu do nového prefixu a rovnou zvol Wine.")
+            g.runner, g.proton = new_runner, new_path
         try:
             g.steam_appid = int(self.appid.text() or 0)
         except ValueError:
@@ -2055,6 +2066,9 @@ class MainWindow(QMainWindow):
         if not core.runner_ok(g):
             QMessageBox.warning(self, core.APP_NAME, "Zvolený Proton / Wine nebyl nalezen. Vyber jiný v Nastavení hry.")
             return
+        if core.wine_problem(g):
+            QMessageBox.warning(self, core.APP_NAME, core.wine_problem(g))
+            return
         cmd = core.launcher_command() + ["--run", g.id]
         subprocess.Popen(cmd, start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         self.statusBar().showMessage(f"Spouštím {g.name}…", 6000)
@@ -2102,59 +2116,96 @@ class MainWindow(QMainWindow):
         if not (Path(g.prefix) / "pfx" / "drive_c").is_dir():
             QMessageBox.warning(self, core.APP_NAME, "Prefix ještě neexistuje (hra nebyla nainstalována).")
             return
+        problem = core.wine_problem(g)
+        if problem:
+            QMessageBox.warning(self, core.APP_NAME, problem)
+            return
         label = label or Path(exe.replace("\\", "/")).name
+        if g.runner == "wine" and not exe.lower().endswith((".exe", ".com")) and Path(exe).is_file():
+            exe, args = "start", ["/wait", "/unix", exe, *(args or [])]   # .bat, .lnk…
         log = Path(g.prefix) / "herna-tool.log"
         attempts = self._attempts(g, exe, list(args or []), prefer_wine)
         cwd = cwd or (str(Path(exe).parent) if Path(exe).is_file() else str(g.drive_c))
         self.statusBar().showMessage(f"Spouštím {label}…", 8000)
         self._run_attempt(g, attempts, 0, label, cwd, log)
 
-    def _run_attempt(self, g, attempts, i, label, cwd, log):
+    def _run_attempt(self, g, attempts, i, label, cwd, log, retried=False):
         name, cmd, env = attempts[i]
         try:
-            with open(log, "w" if i == 0 else "a") as f:
+            with open(log, "w" if (i == 0 and not retried) else "a") as f:
                 f.write(f"\n=== {label} – pokus {i + 1}: {name} ===\n$ "
                         + " ".join(shlex.quote(c) for c in cmd) + f"\n(cwd: {cwd})\n\n")
+            start_pos = log.stat().st_size
         except OSError:
-            pass
+            start_pos = 0
         proc = QProcess(self)
         penv = QProcessEnvironment()
         for k, v in env.items():
             penv.insert(k, str(v))
         proc.setProcessEnvironment(penv)
-        proc.setWorkingDirectory(cwd)
+        proc.setWorkingDirectory(cwd if Path(cwd).is_dir() else str(core.HOME))
         proc.setProcessChannelMode(QProcess.ProcessChannelMode.MergedChannels)
         proc.setStandardOutputFile(str(log), QProcess.OpenModeFlag.Append)
         started = time.time()
         self._tools = getattr(self, "_tools", set())
         self._tools.add(proc)
 
+        def output() -> str:
+            try:
+                with open(log, errors="replace") as f:
+                    f.seek(start_pos)
+                    return f.read().lower()
+            except OSError:
+                return ""
+
         def finished(code, _status=None):
             self._tools.discard(proc)
             took = time.time() - started
-            if took > 6 or code == 0:
+            out = output()
+            errored = any(p in out for p in core.WINE_ERROR_PATTERNS)
+            if took > 6 and not errored:
                 return                                   # běželo normálně
+            if code == 0 and not errored:
+                return
+            if "version mismatch" in out and not retried:  # visí wineserver jiné verze (např. Protonu)
+                self.statusBar().showMessage("V prefixu běžel jiný wineserver – ukončuji a zkouším znovu…", 6000)
+                core.kill_prefix(g)
+                subprocess.run(["pkill", "-f", f"wineserver.*{Path(g.prefix).name}"], capture_output=True)
+                QTimer.singleShot(1500, lambda: self._run_attempt(g, attempts, i, label, cwd, log, True))
+                return
             if i + 1 < len(attempts):
                 self.statusBar().showMessage(f"{label}: {name} selhal, zkouším {attempts[i + 1][0]}…", 8000)
                 self._run_attempt(g, attempts, i + 1, label, cwd, log)
             else:
-                self._tool_failed(label, log, code)
+                self._tool_failed(label, log, code, g)
 
         def error(err):
             if err == QProcess.ProcessError.FailedToStart:
+                try:
+                    with open(log, "a") as f:
+                        f.write(f"Nelze spustit: {cmd[0]} ({proc.errorString()})\n")
+                except OSError:
+                    pass
                 finished(-1)
 
         proc.finished.connect(finished)
         proc.errorOccurred.connect(error)
         proc.start(cmd[0], cmd[1:])
 
-    def _tool_failed(self, label, log: Path, code):
+    def _tool_failed(self, label, log: Path, code, g: Game | None = None):
         try:
             tail = "\n".join(log.read_text(errors="replace").splitlines()[-40:])
         except OSError:
             tail = ""
+        hint = ""
+        low = tail.lower()
+        if g is not None and g.runner == "wine" and core.proton_made_prefix(g):
+            hint = ("\n\nTento prefix vytvořil Proton – obyčejné Wine (zvlášť starší verze) s ním nemusí fungovat. "
+                    "Vrať hru na Proton, nebo ji nainstaluj znovu do nového prefixu s Wine.")
+        elif "cannot open shared object" in low or "no such file or directory" in low:
+            hint = "\n\nChybí knihovny pro toto Wine – zkus jiné Wine (Kron4ek wow64) nebo Proton."
         box = QMessageBox(QMessageBox.Icon.Warning, core.APP_NAME,
-                          f"{label} se nepodařilo spustit (kód {code}).\n\nLog: {log}", parent=self)
+                          f"{label} se nepodařilo spustit (kód {code}).{hint}\n\nLog: {log}", parent=self)
         box.setDetailedText(tail)
         box.exec()
 
@@ -2168,11 +2219,21 @@ class MainWindow(QMainWindow):
         if not shutil.which("winetricks"):
             QMessageBox.information(self, core.APP_NAME, "Winetricks není nainstalovaný (sudo dnf install winetricks).")
             return
+        problem = core.wine_problem(g)
+        if problem:
+            QMessageBox.warning(self, core.APP_NAME, problem)
+            return
         env = core.build_env(g, self.cfg)
         wine = core.wine_binary(g)
-        env.update({"WINEPREFIX": str(Path(g.prefix) / "pfx"), "WINE": wine,
-                    "WINESERVER": str(Path(wine).with_name("wineserver"))})
-        subprocess.Popen(["winetricks", "--gui"], env=env, start_new_session=True)
+        ws = core.wineserver_binary(g) or str(Path(wine).with_name("wineserver"))
+        env.update({"WINEPREFIX": str(Path(g.prefix) / "pfx"), "WINE": wine, "WINESERVER": ws})
+        for k in ("STEAM_COMPAT_DATA_PATH", "PROTONPATH", "GAMEID", "STORE"):
+            env.pop(k, None)
+        if wine != "wine" and Path(wine).exists():
+            env["PATH"] = str(Path(wine).parent) + ":" + env.get("PATH", "")
+        self.statusBar().showMessage("Spouštím winetricks…", 6000)
+        self._run_attempt(g, [("winetricks", ["winetricks", "--gui"], env)], 0, "winetricks",
+                          str(g.drive_c), Path(g.prefix) / "herna-tool.log")
 
     def run_in_prefix(self, g: Game):
         if not g:

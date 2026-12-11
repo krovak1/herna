@@ -17,7 +17,7 @@ from pathlib import Path
 
 APP_NAME = "Herna"
 APP_ID = "herna"
-VERSION = "1.3.0"
+VERSION = "1.3.1"
 
 HOME = Path.home()
 XDG_CONFIG = Path(os.environ.get("XDG_CONFIG_HOME", HOME / ".config"))
@@ -911,6 +911,31 @@ def wineserver_env(g: Game) -> dict:
     env = os.environ.copy()
     env["WINEPREFIX"] = str(Path(g.prefix) / "pfx") if g.runner != "wine" else str(Path(g.prefix))
     return env
+
+
+WINE_ERROR_PATTERNS = ("version mismatch", "could not exec", "could not load", "no such file or directory",
+                       "cannot open shared object", "bad exe format", "wine: cannot find",
+                       "not owned by you", "is not a valid", "failed to start", "err:module:import_dll")
+
+
+def wine_problem(g: Game) -> str:
+    """Zjevný problém se spouštěčem Wine, který jde vysvětlit (jinak '')."""
+    if g.runner != "wine":
+        return ""
+    wine = Path(wine_binary(g))
+    if not wine.is_file():
+        return f"Wine nenalezeno: {wine}"
+    if binary_arch(wine) == "i386" and not any(Path(p).exists() for p in
+                                               ("/lib/ld-linux.so.2", "/usr/lib/ld-linux.so.2")):
+        return ("Toto Wine má 32bitový spouštěč, ale v systému chybí 32bitové knihovny.\n"
+                "Fedora: sudo dnf install glibc.i686 libgcc.i686 freetype.i686 mesa-libGL.i686 "
+                "vulkan-loader.i686\nNebo použij novější Wine (Kron4ek wow64) / Proton.")
+    return ""
+
+
+def proton_made_prefix(g: Game) -> bool:
+    p = Path(g.prefix)
+    return any((p / n).exists() for n in ("tracked_files", "config_info", "version"))
 
 
 def kill_prefix(g: Game) -> bool:
