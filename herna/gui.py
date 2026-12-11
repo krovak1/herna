@@ -87,6 +87,12 @@ QPushButton#primary:disabled {{ background: {c['btn']}; color: {c['dis']}; }}
 QPushButton#play {{ background: #2fa84f; border: none; color: white; font-weight: 700;
     font-size: 13pt; padding: 10px 26px; }}
 QPushButton#play:hover {{ background: #38c25c; }}
+QPushButton#starting {{ background: #d98a1c; border: none; color: white; font-weight: 700;
+    font-size: 13pt; padding: 10px 26px; }}
+QPushButton#starting:hover {{ background: #e89a2c; }}
+QPushButton#stop {{ background: #d13d33; border: none; color: white; font-weight: 700;
+    font-size: 13pt; padding: 10px 26px; }}
+QPushButton#stop:hover {{ background: #e24b40; }}
 QPushButton#danger {{ color: {c['danger']}; }}
 QLineEdit, QComboBox, QPlainTextEdit, QTextBrowser, QTextEdit, QSpinBox {{ background: {c['base']};
     color: {c['text']}; border: 1px solid {c['border']}; border-radius: 7px; padding: 5px 8px;
@@ -1778,7 +1784,7 @@ class DetailPanel(QWidget):
         lay.addWidget(self.meta)
         self.play = QPushButton("▶  Hrát")
         self.play.setObjectName("play")
-        self.play.clicked.connect(lambda: self.main.play(self.g))
+        self.play.clicked.connect(lambda: self.main.play_toggle(self.g))
         lay.addWidget(self.play)
         grid = QGridLayout()
         btns = [("⚙ Nastavení", lambda: self.main.edit_game(self.g)),
@@ -1808,11 +1814,27 @@ class DetailPanel(QWidget):
         lay.addWidget(sc, 1)
         self.g = None
 
+    def set_play_state(self, state: str, extra: str = ""):
+        text, name, tip = {
+            "idle": ("▶  Hrát", "play", "Spustit hru"),
+            "starting": ("⏳  Spouštím…", "starting", "Hra se spouští – kliknutím spuštění zrušíš"),
+            "running": ("⏹  Zastavit", "stop", "Hra běží – kliknutím ji ukončíš"),
+        }[state]
+        if extra:
+            text += f"  {extra}"
+        if self.play.objectName() != name or self.play.text() != text:
+            self.play.setObjectName(name)
+            self.play.setText(text)
+            self.play.setToolTip(tip)
+            self.play.style().unpolish(self.play)
+            self.play.style().polish(self.play)
+
     def show_game(self, g: Game | None):
         self.g = g
         self.setVisible(g is not None)
         if not g:
             return
+        self.main.update_play_states()
         self.cover.setPixmap(rounded(cover_pixmap(g, 220, 330)))
         self.title.setText(g.name)
         last = time.strftime("%d.%m.%Y %H:%M", time.localtime(g.last_played)) if g.last_played else "nikdy"
@@ -1907,7 +1929,8 @@ class MainWindow(QMainWindow):
         self.grid.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.grid.customContextMenuRequested.connect(self.context_menu)
         self.grid.currentItemChanged.connect(self.select)
-        self.grid.itemDoubleClicked.connect(lambda it: self.play(self.lib.games.get(it.data(Qt.ItemDataRole.UserRole))))
+        self.grid.itemDoubleClicked.connect(
+            lambda it: self.play(self.lib.games.get(it.data(Qt.ItemDataRole.UserRole))))
         self.stack.addWidget(self.drop)
         self.stack.addWidget(self.grid)
         split.addWidget(self.stack)
@@ -1917,7 +1940,12 @@ class MainWindow(QMainWindow):
         root.addWidget(split, 1)
         self.statusBar().showMessage(self._status_text())
 
+        self.sessions: dict = {}
+        self._last_running: set = set()
         self.refresh()
+        self.play_timer = QTimer(self, interval=1500)
+        self.play_timer.timeout.connect(self.update_play_states)
+        self.play_timer.start()
         self.disc_timer = QTimer(self, interval=4000)
         self.disc_timer.timeout.connect(self.check_discs)
         self.disc_timer.start()
@@ -1942,7 +1970,9 @@ class MainWindow(QMainWindow):
 
     def _status_text(self):
         umu = "umu-launcher" if (core.umu_available() and self.cfg.get("use_umu")) else "proton skript"
-        return (f"{len(self.lib.games)} her  •  {len(core.find_protons(self.cfg))} Protonů, "
+        run = [self.lib.games[i].name for i in getattr(self, "_last_running", set()) if i in self.lib.games]
+        playing = f"  •  ▶ {', '.join(run)}" if run else ""
+        return (f"{len(self.lib.games)} her{playing}  •  {len(core.find_protons(self.cfg))} Protonů, "
                 f"{len(core.find_wines(self.cfg))} Wine  •  Proton přes: {umu}")
 
     def changeEvent(self, e):
@@ -2057,6 +2087,63 @@ class MainWindow(QMainWindow):
                     self.grid.setCurrentRow(i)
             self.statusBar().showMessage(f"„{w.game.name}“ přidána – najdeš ji i v nabídce Start.", 8000)
 
+    # ---------- spouštění her: Hrát / Spouštím / Zastavit ----------
+    def game_state(self, g: Game, procs=None) -> str:
+        procs = procs if procs is not None else core.snapshot_procs()
+        if core.game_pids(g, procs):
+            return "running"
+        if g.id in self.sessions or core.launcher_pids(g, procs):
+            return "starting"
+        return "idle"
+
+    def update_play_states(self):
+        """Volá se každé 1,5 s: stav tlačítka, značka v knihovně, detekce startu."""
+        procs = core.snapshot_procs()
+        for gid, sess in list(self.sessions.items()):
+            g = self.lib.games.get(gid)
+            if g and core.game_pids(g, procs):
+                if not sess.get("seen"):
+                    sess["seen"] = True
+                    self.statusBar().showMessage(f"{g.name} běží.", 5000)
+        running = set()
+        for i in range(self.grid.count()):
+            it = self.grid.item(i)
+            g = self.lib.games.get(it.data(Qt.ItemDataRole.UserRole))
+            if not g:
+                continue
+            st = self.game_state(g, procs)
+            if st != "idle":
+                running.add(g.id)
+            want = g.name + ("\n▶ hraje" if st == "running" else "\n⏳ spouští se" if st == "starting" else "")
+            if it.text() != want:
+                it.setText(want)
+        g = self.detail.g
+        if g:
+            st = self.game_state(g, procs)
+            extra = ""
+            sess = self.sessions.get(g.id)
+            if st == "starting" and sess:
+                secs = int(time.time() - sess["t"])
+                extra = f"{secs} s" if secs >= 5 else ""
+                if secs == 45:
+                    self.statusBar().showMessage("Pořád se spouští… při prvním spuštění umu stahuje runtime "
+                                                 "a protonfixes. Log: 📄 Log", 10000)
+            self.detail.set_play_state(st, extra)
+        if running != self._last_running:
+            self._last_running = running
+            self.statusBar().showMessage(self._status_text())
+
+    def play_toggle(self, g: Game | None):
+        if not g:
+            return
+        st = self.game_state(g)
+        if st == "idle":
+            self.play(g)
+        elif st == "starting":
+            self.stop(g, confirm=False)
+        else:
+            self.stop(g, confirm=True)
+
     def play(self, g: Game | None):
         if not g:
             return
@@ -2069,9 +2156,69 @@ class MainWindow(QMainWindow):
         if core.wine_problem(g):
             QMessageBox.warning(self, core.APP_NAME, core.wine_problem(g))
             return
+        if self.game_state(g) != "idle":
+            return
         cmd = core.launcher_command() + ["--run", g.id]
-        subprocess.Popen(cmd, start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        proc = QProcess(self)
+        proc.setProcessChannelMode(QProcess.ProcessChannelMode.MergedChannels)
+        self.sessions[g.id] = {"proc": proc, "t": time.time(), "seen": False, "out": b""}
+
+        def read():
+            self.sessions.get(g.id, {}).setdefault("out", b"")
+            if g.id in self.sessions:
+                self.sessions[g.id]["out"] += bytes(proc.readAllStandardOutput())
+
+        proc.readyReadStandardOutput.connect(read)
+        proc.finished.connect(lambda code, _s, gid=g.id: self._game_finished(gid, code))
+        proc.errorOccurred.connect(lambda e, gid=g.id: e == QProcess.ProcessError.FailedToStart
+                                   and self._game_finished(gid, -1))
+        proc.start(cmd[0], cmd[1:])
         self.statusBar().showMessage(f"Spouštím {g.name}…", 6000)
+        self.update_play_states()
+
+    def _game_finished(self, gid: str, code: int):
+        sess = self.sessions.pop(gid, None)
+        g = self.lib.games.get(gid)
+        self.lib.load()
+        self.refresh()
+        if not sess or not g or sess.get("stopped"):
+            return
+        took = time.time() - sess["t"]
+        if sess.get("seen") or took > 20:
+            self.statusBar().showMessage(f"{g.name} ukončena.", 5000)
+            return
+        # hra nenaběhla
+        log = Path(g.prefix) / "herna-last-run.log"
+        try:
+            tail = "\n".join(log.read_text(errors="replace").splitlines()[-40:])
+        except OSError:
+            tail = ""
+        out = sess.get("out", b"").decode("utf-8", "replace").strip()
+        box = QMessageBox(QMessageBox.Icon.Warning, core.APP_NAME,
+                          f"{g.name} se nespustila (skončilo po {took:.0f} s, kód {code}).\n\n"
+                          "Zkus jiný Proton/Wine v Nastavení hry, nebo se podívej do logu.\n"
+                          f"Log: {log}", parent=self)
+        box.setDetailedText((out + "\n\n" if out else "") + tail)
+        box.exec()
+
+    def stop(self, g: Game, confirm: bool = True):
+        if confirm and ask(self, core.APP_NAME, f"Ukončit {g.name}?\nNeuložený postup ve hře se ztratí.") \
+                != QMessageBox.StandardButton.Yes:
+            return
+        sess = self.sessions.get(g.id)
+        if sess:
+            sess["stopped"] = True
+        self.statusBar().showMessage(f"Ukončuji {g.name}…", 5000)
+        self.detail.set_play_state("starting", "– ukončuji")
+
+        def done(_=None):
+            if sess and sess["proc"].state() != QProcess.ProcessState.NotRunning:
+                sess["proc"].kill()
+            self.sessions.pop(g.id, None)
+            self.statusBar().showMessage(f"{g.name} ukončena.", 5000)
+            self.update_play_states()
+
+        run_bg(core.stop_game, g, on_done=done, on_fail=lambda e: done())
 
     def edit_game(self, g: Game):
         if g and GameSettingsDialog(g, self.cfg, self).exec():
@@ -2314,7 +2461,9 @@ class MainWindow(QMainWindow):
             return
         g = self.lib.games.get(it.data(Qt.ItemDataRole.UserRole))
         m = QMenu(self)
-        for text, fn in (("▶ Hrát", self.play), ("⚙ Nastavení", self.edit_game),
+        st = self.game_state(g)
+        first = ("▶ Hrát", self.play) if st == "idle" else ("⏹ Zastavit", lambda g: self.stop(g))
+        for text, fn in (first, ("⚙ Nastavení", self.edit_game),
                          ("📁 Složka prefixu", self.open_prefix), ("🍷 Winecfg", self.winecfg), ("🔎 Info o hře…", self.refresh_info),
                          ("⏹ Ukončit procesy v prefixu", lambda g: (core.kill_prefix(g),
                           self.statusBar().showMessage("Procesy v prefixu ukončeny.", 4000))),

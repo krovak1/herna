@@ -17,7 +17,7 @@ from pathlib import Path
 
 APP_NAME = "Herna"
 APP_ID = "herna"
-VERSION = "1.3.1"
+VERSION = "1.4.0"
 
 HOME = Path.home()
 XDG_CONFIG = Path(os.environ.get("XDG_CONFIG_HOME", HOME / ".config"))
@@ -975,21 +975,115 @@ def launch_game(g: Game, cfg: Config, wait: bool = False) -> subprocess.Popen:
                             stdout=log, stderr=subprocess.STDOUT, start_new_session=not wait)
 
 
+# --------------------------------------------------------------------------- #
+# Běžící hry
+# --------------------------------------------------------------------------- #
+def _proc_cmdlines():
+    for d in Path("/proc").iterdir():
+        if not d.name.isdigit():
+            continue
+        try:
+            raw = (d / "cmdline").read_bytes()
+        except OSError:
+            continue
+        if raw:
+            yield int(d.name), [a.decode("utf-8", "replace") for a in raw.split(b"\0") if a]
+
+
+def game_pids(g: Game, procs=None) -> list[int]:
+    """PID běžících Windows procesů hry. Wine přepisuje argv[0] na cestu exe (C:\\…\\Hra.exe),
+    takže se pozná skutečně běžící hra – ne jen spouštěč (proton/umu), který ji teprve chystá."""
+    if not g.exe:
+        return []
+    name = Path(g.exe).name.lower()
+    pids = []
+    for pid, args in (procs if procs is not None else _proc_cmdlines()):
+        first = args[0].replace("\\", "/").lower()
+        if first.endswith("/" + name) or first == name:
+            pids.append(pid)
+    return pids
+
+
+def launcher_pids(g: Game, procs=None) -> list[int]:
+    """Procesy 'herna --run <id>' (spouštěč z menu nebo z GUI)."""
+    out = []
+    for pid, args in (procs if procs is not None else _proc_cmdlines()):
+        if "--run" in args and g.id in args and any("herna" in a for a in args[:3]):
+            out.append(pid)
+    return out
+
+
+def snapshot_procs() -> list:
+    return list(_proc_cmdlines())
+
+
+def stop_game(g: Game):
+    """Ukončí hru: wineserver -k v prefixu, pak zbylé procesy hry a spouštěče."""
+    import signal
+    kill_prefix(g)
+    time.sleep(0.5)
+    for pid in game_pids(g):
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except OSError:
+            pass
+    # spouštěč (herna --run) má skončit sám a zapsat herní čas – dát mu chvíli
+    for _ in range(16):
+        if not game_pids(g) and not launcher_pids(g):
+            return
+        time.sleep(0.5)
+    for pid in game_pids(g):
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except OSError:
+            pass
+    for pid in launcher_pids(g):
+        if pid != os.getpid():
+            try:
+                os.kill(pid, signal.SIGTERM)       # run_and_track čas i tak uloží
+            except OSError:
+                pass
+
+
 def run_and_track(gid: str) -> int:
-    """CLI režim (z ikony v menu): spustí hru, počká a zapíše herní čas."""
+    """CLI režim (z ikony v menu i z tlačítka Hrát): spustí hru, počká a zapíše herní čas."""
     cfg, lib = Config(), Library()
     g = lib.games.get(gid)
     if not g:
         print(f"Hra {gid} není v knihovně.", file=sys.stderr)
         return 1
+    if game_pids(g):
+        print(f"{g.name} už běží.", file=sys.stderr)
+        return 0
+    # Visící procesy z minula (zaseklá hra, launcher, explorer) by Proton nechaly
+    # před startem čekat donekonečna (waitforexitandrun) – uklidit.
+    if (Path(g.prefix) / "pfx" / "drive_c").is_dir():
+        kill_prefix(g)
     start = time.time()
-    proc = launch_game(g, cfg, wait=True)
-    rc = proc.wait()
-    lib.load()  # mohla se mezitím změnit v GUI
-    if gid in lib.games:
-        lib.games[gid].playtime += time.time() - start
-        lib.games[gid].last_played = start
-        lib.save()
+    try:
+        proc = launch_game(g, cfg, wait=True)
+    except Exception as e:
+        try:
+            with open(Path(g.prefix) / "herna-last-run.log", "a") as f:
+                f.write(f"\nCHYBA: {e}\n")
+        except OSError:
+            pass
+        print(f"CHYBA: {e}", file=sys.stderr)
+        return 2
+    import signal
+
+    def on_term(_sig, _frm):
+        raise SystemExit(143)
+    signal.signal(signal.SIGTERM, on_term)
+    rc = 143
+    try:
+        rc = proc.wait()
+    finally:
+        lib.load()  # mohla se mezitím změnit v GUI
+        if gid in lib.games:
+            lib.games[gid].playtime += time.time() - start
+            lib.games[gid].last_played = start
+            lib.save()
     return rc
 
 
@@ -1066,11 +1160,12 @@ def extract_exe_icon(exe: str, dest: Path) -> str:
 
 
 def launcher_command() -> list[str]:
-    exe = shutil.which(APP_ID)
-    if exe:
-        return [exe]
+    """Spouštěč téže verze Herny, která právě běží (ne případná starší z PATH)."""
     main = Path(__file__).resolve().parent.parent / "herna.py"
-    return [sys.executable, str(main)]
+    if main.is_file():
+        return [sys.executable, str(main)]
+    exe = shutil.which(APP_ID)
+    return [exe] if exe else [sys.executable, "-m", "herna"]
 
 
 def _desktop_quote(arg: str) -> str:

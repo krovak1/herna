@@ -20,7 +20,7 @@ Jednoduchý správce Windows her pro Linux přes **Proton / Proton-GE** – Lutr
 - Po instalaci **sám najde spouštěcí soubor** v instalační složce hry – podle zástupců (.lnk), které vytvořil instalátor, GOG metadat (`goggame-*.info`) a hodnocení .exe (odinstalátory, redisty a launchery bokem). Převezme i parametry ze zástupce. V Nastavení hry je tlačítko „Najít automaticky“.
 - Vytáhne ikonu z .exe a vytvoří **ikonu v nabídce Start** (volitelně i na ploše).
 - Tři vzhledy: **tmavý, světlý, světle šedý** (tlačítko ◐ nahoře) – přizpůsobí se i systémové dialogy.
-- Knihovna her s herním časem; hry jdou spouštět z Herny i z menu.
+- Knihovna her s herním časem; hry jdou spouštět z Herny i z menu. Tlačítko **▶ Hrát → ⏳ Spouštím → ⏹ Zastavit** ukazuje stav hry (i spuštěné z menu).
 - Na hru: verze Protonu, parametry, DXVK/esync/fsync/NVAPI, MangoHud, GameMode, vlastní proměnné, winecfg, winetricks, spuštění patche/traineru v prefixu.
 
 ## Instalace balíčku
