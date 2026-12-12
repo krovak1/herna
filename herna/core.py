@@ -17,7 +17,7 @@ from pathlib import Path
 
 APP_NAME = "Herna"
 APP_ID = "herna"
-VERSION = "1.4.0"
+VERSION = "1.4.1"
 
 HOME = Path.home()
 XDG_CONFIG = Path(os.environ.get("XDG_CONFIG_HOME", HOME / ".config"))
@@ -150,6 +150,12 @@ class Game:
     @staticmethod
     def from_dict(d: dict) -> "Game":
         known = {k: v for k, v in d.items() if k in Game.__dataclass_fields__}
+        for k, v in known.items():                       # nulové znaky (např. z .lnk) rozbijí spuštění
+            if isinstance(v, str) and "\x00" in v:
+                known[k] = v.replace("\x00", "").strip()
+        if isinstance(known.get("env"), dict):
+            known["env"] = {str(k).replace("\x00", ""): str(v).replace("\x00", "")
+                            for k, v in known["env"].items() if str(k).replace("\x00", "")}
         return Game(**known)
 
     @property
@@ -967,11 +973,13 @@ def launch_game(g: Game, cfg: Config, wait: bool = False) -> subprocess.Popen:
     exe = g.exe
     if not exe or not Path(exe).exists():
         raise FileNotFoundError(f"Spouštěcí soubor neexistuje:\n{exe}")
-    cmd = build_command(g, cfg, exe, shlex.split(g.args or ""))
+    args = [a for a in shlex.split((g.args or "").replace("\x00", "")) if a]
+    cmd = [c.replace("\x00", "") for c in build_command(g, cfg, exe, args)]
     log = open(Path(g.prefix) / "herna-last-run.log", "w")
     log.write("$ " + " ".join(shlex.quote(c) for c in cmd) + "\n\n")
     log.flush()
-    return subprocess.Popen(cmd, env=build_env(g, cfg), cwd=g.workdir or str(Path(exe).parent),
+    env = {k: v.replace("\x00", "") for k, v in build_env(g, cfg).items() if "\x00" not in k}
+    return subprocess.Popen(cmd, env=env, cwd=g.workdir or str(Path(exe).parent),
                             stdout=log, stderr=subprocess.STDOUT, start_new_session=not wait)
 
 
@@ -1300,8 +1308,9 @@ def parse_lnk(path: str) -> dict:
     if not target and strings.get("relpath"):
         rel = strings["relpath"].replace("\\", "/")
         target = str((Path(path).parent / rel).resolve())
-    return {"target": target, "args": strings.get("args", ""),
-            "workdir": strings.get("workdir", ""), "name": strings.get("name", "")}
+    clean = lambda v: (v or "").replace("\x00", "").strip()   # noqa: E731
+    return {"target": clean(target), "args": clean(strings.get("args", "")),
+            "workdir": clean(strings.get("workdir", "")), "name": clean(strings.get("name", ""))}
 
 
 def win_to_linux(drive_c: Path, winpath: str) -> str:

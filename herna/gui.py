@@ -1253,7 +1253,7 @@ class AddGameWizard(QDialog):
         g.exe = it.data(Qt.ItemDataRole.UserRole)
         g.workdir = str(Path(g.exe).parent)
         if not g.args and it.data(Qt.ItemDataRole.UserRole + 1):
-            g.args = it.data(Qt.ItemDataRole.UserRole + 1)
+            g.args = it.data(Qt.ItemDataRole.UserRole + 1).replace("\x00", "").strip()
         icon_path = core.ICONS_DIR / f"{g.id}.png"
         g.icon = core.extract_exe_icon(g.exe, icon_path)
         img = QImage(g.cover) if (not g.icon and g.cover and Path(g.cover).exists()) else QImage()
@@ -1494,7 +1494,7 @@ class GameSettingsDialog(QDialog):
         if self.exe.text() != g.exe:
             g.exe = self.exe.text()
             g.workdir = str(Path(g.exe).parent)
-        g.args = self.args.text()
+        g.args = self.args.text().replace("\x00", "").strip()
         g.cover = self.cover_path
         if self.proton.currentData():
             new_runner, new_path = parse_rkey(self.proton.currentData())
